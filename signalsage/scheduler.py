@@ -14,6 +14,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from signalsage.digest.pipeline import DigestPipeline
+from signalsage.digest.routing import SHARED_TOPIC
 from signalsage.digest.store import ArticleStore
 from signalsage.digest.watch import WatchKeywords
 
@@ -152,6 +153,20 @@ class DigestScheduler:
                     self.pipeline.always_deliver.add(name)
             except ValueError as exc:
                 logger.error("Skipping topic '%s': %s", name, exc)
+        # Every source by URL (topic files and the central list), and the central
+        # sources that belong to no topic: collected on their own, for routing only.
+        for topic in self._topics:
+            for source in topic.get("sources") or []:
+                if isinstance(source, dict) and source.get("url"):
+                    self.pipeline.source_config.setdefault(source["url"], source)
+        unpinned = [
+            s
+            for s in watchlist.get("sources") or []
+            if isinstance(s, dict) and s.get("url") and not s.get("topics")
+        ]
+        for source in unpinned:
+            self.pipeline.source_config.setdefault(source["url"], source)
+        self._shared_topic = {"name": SHARED_TOPIC, "sources": unpinned} if unpinned else None
         if self._topics:
             interval = max(1, int((pipeline_settings or {}).get("collection_minutes", 15)))
             self._scheduler.add_job(
@@ -180,6 +195,15 @@ class DigestScheduler:
                 await self.pipeline.collect(topic)
             except Exception:
                 logger.exception("Collection failed for %s; checkpoint retained", topic["name"])
+        if self._shared_topic:
+            try:
+                await self.pipeline.collect(self._shared_topic)
+            except Exception:
+                logger.exception("Collection failed for unpinned sources; checkpoint retained")
+        try:
+            await self.pipeline.route(self._topics)
+        except Exception:
+            logger.exception("Routing failed; stories stay with their own topics")
         await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
         await self._urgent_pass()
 

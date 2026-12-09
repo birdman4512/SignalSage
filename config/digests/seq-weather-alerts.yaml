@@ -44,6 +44,3 @@ alert_keywords:
 exclude_keywords: ["cancellation", "cancelled"]
 digest_channel: "#general"
 top_stories_count: 3
-sources:
-  - name: "BoM Queensland Warnings"
-    url: "http://www.bom.gov.au/fwo/IDZ00056.warnings_qld.xml"

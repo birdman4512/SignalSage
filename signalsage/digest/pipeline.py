@@ -13,6 +13,7 @@ from . import reddit
 from .collection import collect_source, fetch_article_text
 from .fetcher import _transcribe_audio, clean_title, parse_lookback
 from .ranking import contains, fingerprint, score_article, similar_story
+from .routing import CallBudget, keyword_score, routed_topics, routing_settings, vetoed
 from .store import ArticleStore
 from .summarizer import SummaryValidationError, excerpt_summary
 from .transcripts import fetch_transcript, select_passages, transcript_url
@@ -56,6 +57,10 @@ class DigestPipeline:
         self._fetch_limit = asyncio.Semaphore(4)
         self._source_cache: dict = {}
         self._generation_retry: dict[str, float] = {}
+        # Every configured source by URL, for per-source settings of routed stories.
+        self.source_config: dict[str, dict] = {}
+        self._route_budget = CallBudget(routing_settings(self.settings)["max_ai_calls_per_day"])
+        self._next_ai_route = 0.0
         reddit.configure(self.settings.get("reddit"))
 
     async def collect(self, topic: dict) -> int:
@@ -321,7 +326,10 @@ class DigestPipeline:
                         if dest not in {d for d, _, _ in destinations}:
                             urgent_seen.append(await self.store.acall("reservations", dest))
             include, exclude = self.keywords.get(topic["name"])
-            sources_by_url = {s["url"]: s for s in topic.get("sources", []) if s.get("url")}
+            sources_by_url = {
+                **self.source_config,
+                **{s["url"]: s for s in topic.get("sources", []) if s.get("url")},
+            }
             profile = {**self.profile, **topic.get("profile", {})}
             threshold = float(profile.get("minimum_score", 2.5))
             feedback = await self.store.acall("feedback_weights")
@@ -347,6 +355,10 @@ class DigestPipeline:
                 score, reasons, veto = score_article(
                     article, profile, include, exclude, feedback, open_topic=not include
                 )
+                if article.get("routed") and not veto and score < threshold:
+                    # Routing already judged it relevant here; don't ask again.
+                    score = threshold
+                    reasons.append(f"Routed: {article['routed']}")
                 if veto or score <= 0:
                     await self.store.acall(
                         "decision",
@@ -581,6 +593,119 @@ class DigestPipeline:
                 ),
             },
         }
+
+    async def route(self, topics: list[dict]) -> dict:
+        """Offer recent stories from every source to every routed topic.
+
+        Clear keyword matches are linked straight away. Stories with room for
+        more topics go to the model at most every ``interval_minutes``, in
+        batches, within a rolling daily call cap; ``ai: shadow`` only logs and
+        records what it would have routed. Undecided stories age out after
+        ``max_age_hours``.
+        """
+        cfg = routing_settings(self.settings)
+        targets = routed_topics(topics)
+        metrics = {"considered": 0, "keyword": 0, "ai": 0, "shadow": 0, "calls": 0}
+        if not cfg["enabled"] or not targets:
+            return metrics
+        max_topics = max(1, int(cfg["max_topics_per_story"]))
+        mode = str(cfg["ai"]).strip().lower()
+        since = time.time() - float(cfg["max_age_hours"]) * 3600
+        articles = await self.store.acall("route_candidates", since)
+        waiting: list[dict] = []
+        for article in articles:
+            source = self.source_config.get(article.get("source_url", ""), {})
+            if source.get("share") is False:
+                await self.store.acall("route", article["id"], [], "unshared")
+                continue
+            metrics["considered"] += 1
+            linked = set(article.get("linked") or [])
+            clear: list[tuple[float, str]] = []
+            choices: list[str] = []
+            for topic in targets:
+                name = topic["name"]
+                if name in linked:
+                    continue
+                include, exclude = self.keywords.get(name)
+                profile = {**self.profile, **topic.get("profile", {})}
+                if vetoed(article, [*exclude, *profile.get("exclude", [])]):
+                    continue
+                score = keyword_score(article, include)
+                if include and score >= float(profile.get("minimum_score", 2.5)):
+                    clear.append((score, name))
+                else:
+                    choices.append(name)
+            clear.sort(reverse=True)
+            picks = [(name, f"keyword match ({score:g})") for score, name in clear[:max_topics]]
+            slots = max_topics - len(picks)
+            if slots <= 0 or not choices or mode not in ("shadow", "on"):
+                metrics["keyword"] += await self.store.acall(
+                    "route", article["id"], picks, "keywords"
+                )
+                continue
+            # Clear matches don't wait for the model.
+            if picks:
+                metrics["keyword"] += await self.store.acall("route", article["id"], picks, None)
+            article.update(_picks=picks, _choices=choices, _slots=slots)
+            waiting.append(article)
+        if waiting and time.monotonic() >= self._next_ai_route:
+            self._next_ai_route = time.monotonic() + float(cfg["interval_minutes"]) * 60
+            await self._route_with_model(waiting, targets, cfg, mode, metrics)
+        if metrics["keyword"] or metrics["ai"] or metrics["shadow"] or metrics["calls"]:
+            logger.info(
+                "Routing: %s (model calls today %d/%d)",
+                metrics,
+                self._route_budget.used(),
+                self._route_budget.per_day,
+            )
+        return metrics
+
+    async def _route_with_model(self, waiting, targets, cfg, mode, metrics) -> None:
+        topics = [
+            {"name": t["name"], "description": str(t["description"]).strip()[:300]} for t in targets
+        ]
+        size = max(1, int(cfg["ai_batch_size"]))
+        for start in range(0, len(waiting), size):
+            if self._route_budget.available() <= 0:
+                logger.info(
+                    "Routing: daily model cap (%d) reached; %d stories keyword-only",
+                    self._route_budget.per_day,
+                    len(waiting) - start,
+                )
+                return
+            chunk = waiting[start : start + size]
+            self._route_budget.spend()
+            metrics["calls"] += 1
+            try:
+                verdicts = await self.summarizer.route_batch(chunk, topics)
+            except ValueError as exc:
+                logger.warning("Routing reply rejected: %s", exc)
+                continue
+            except Exception as exc:  # quota gone or model down: try next interval
+                logger.warning("Routing paused: %s: %s", type(exc).__name__, exc)
+                return
+            for article in chunk:
+                verdict = verdicts.get(article["id"])
+                if verdict is None:
+                    continue  # left undecided; looked at again next interval
+                chosen, reason = verdict
+                extra = [(t, f"AI: {reason}") for t in chosen if t in article["_choices"]]
+                extra = extra[: article["_slots"]]
+                if mode == "on":
+                    metrics["ai"] += await self.store.acall(
+                        "route", article["id"], article["_picks"] + extra, "ai"
+                    )
+                else:
+                    if extra:
+                        metrics["shadow"] += len(extra)
+                        logger.info(
+                            "Routing (shadow) would add %r to %s",
+                            article["title"][:80],
+                            ", ".join(t for t, _ in extra),
+                        )
+                    await self.store.acall(
+                        "route", article["id"], article["_picks"], "shadow", extra
+                    )
 
     def _record_message(self, platform: str, message: str, meta: dict, index: int) -> None:
         articles = meta.get("articles") or []

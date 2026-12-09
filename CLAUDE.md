@@ -41,11 +41,13 @@ signalsage/
     fetcher.py     feed parsing, HTML extraction, podcast audio download for transcription
     store.py       SQLite store (articles, decisions, outbox, deliveries, feedback); migrations.py
     ranking.py     score_article(), canonical URLs, near-duplicate detection
+    routing.py     routing settings, keyword pass helpers, daily model-call budget
     pipeline.py    DigestPipeline: collect → rank → judge → prepare → summarize → enqueue → flush
     summarizer.py  prompts + validation; single and batched (judge_relevance_batch, summarize_batch)
     transcripts.py published show transcripts; watch.py runtime keyword store; reddit.py API client
   bots/            slack.py, discord_bot.py, commands.py (shared !digest/!osint), formatter.py, auth.py
 config/config.yaml            committed defaults;  config/config.local.yaml  install-private (gitignored)
+config/sources.yaml           central source list (topics: pins, share: false); sources.local.yaml private
 config/digests/*.yaml         one topic per file;  *.local.yaml              private topics (gitignored)
 deploy/autodeploy.sh          cron pull-deploy gated on CI
 ```
@@ -53,6 +55,7 @@ deploy/autodeploy.sh          cron pull-deploy gated on CI
 ## How the digest works
 
 - **Collection** runs every `collection_minutes`, independent of posting schedules. Each source's checkpoint commits with its articles. A fresh store imports only `bootstrap_days` of history.
+- **Routing** (`pipeline.route`, after each collection): recent stories from every source are offered to each topic with a `description`. Headline keyword matches link straight away; the rest go to Gemini in batches (`summarizer.route_batch`, topic names as a JSON-schema enum) at most every `interval_minutes`, within a rolling `max_ai_calls_per_day`. A routed link sets `topic_articles.routed`, which makes `publish` skip the relevance check; `routes` records each story's decision so it's routed once. `ai: shadow` (the default) records but doesn't link. Sources pinned to no topic are collected under the `_shared` checkpoint name.
 - **Selection** (`pipeline.publish`): candidates not yet reserved for a destination are scored (`ranking.score_article`). Headline matches score full weight, excerpt matches half. A topic with no keywords is "open" (base score 3). At most `top_n * 2` distinct stories form the window; those below `minimum_score` go to Gemini in **one batched relevance call**.
 - **Summaries**: selected articles get full text (`prepare`), then **one batched summary call** (`summarizer.batch_size`, default 8). Every summary must return its exact `art_id` and a **verbatim evidence quote** from its own source text (`_check_summary`); failures get one batched retry, then fall back to a quoted excerpt (`excerpt_summary`). On `LLMRateLimitError` (daily quota gone) stories post as quoted excerpts, uncached.
 - **Delivery**: one combined message per topic per destination is persisted in the outbox before sending and acknowledged per message; delivery is at-least-once.

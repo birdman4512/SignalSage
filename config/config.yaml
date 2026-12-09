@@ -130,6 +130,20 @@ digest:
       - "emergency directive"
       - "out-of-band"
 
+  # Routing: stories from every source (config/sources.yaml) are offered to each
+  # topic that has a `description`. A headline keyword match routes a story
+  # straight away; the rest go to Gemini in batches (at most every
+  # interval_minutes, within max_ai_calls_per_day) to pick topics from that list.
+  # ai: off = keywords only; shadow = Gemini decides but only logs ("Routing
+  # (shadow) would add ..."); on = act on it. `routing: false` turns it all off.
+  routing:
+    ai: shadow
+    interval_minutes: 60
+    max_topics_per_story: 1        # extra topics a story can be routed to
+    max_ai_calls_per_day: 24       # rolling 24 h; beyond it, keyword routing only
+    ai_batch_size: 40              # stories per Gemini call (headline + short excerpt)
+    max_age_hours: 24              # stories older than this are never routed
+
   # Watch-mode topics (watch_mode: true in the topic file) poll their sources on
   # an interval instead of a cron schedule and post immediately when a new item
   # matches relevance rules AND explicit alert_keywords. This is the default poll interval for watch-mode

@@ -4,22 +4,3 @@ tags: [ham, dx, hamradio]       # !digest ham
 schedule: "0 12 * * *"          # noon daily
 digest_channel: "#radio"
 top_stories_count: 3
-sources:
-  - name: "ARRL News"
-    url: "https://www.arrl.org/news/rss"
-  - name: "DX World"
-    url: "https://dx-world.net/feed/"
-  - name: "RSGB News"
-    url: "https://rsgb.org/main/feed/"
-  - name: "Radio Propagation Reports"
-    url: "https://radio-propagation.net/"
-  - name: "Reddit: Amateur Radio"
-    url: "https://www.reddit.com/r/amateurradio/new/.rss"
-  - name: "AMSAT News"
-    url: "https://www.amsat.org/feed/"
-  - name: "Amateur Radio Newsline"
-    url: "https://www.arnewsline.org/?format=rss"
-  - name: "Hackaday Radio Hacks"
-    url: "https://hackaday.com/category/radio-hacks/feed/"
-  - name: "RTL-SDR Blog"
-    url: "https://www.rtl-sdr.com/feed/"

@@ -13,6 +13,7 @@ The news pipeline reuses the same processor to enrich CVEs mentioned in shortlis
 ```text
 Collect feeds every 15 minutes, including overnight
   → persist individual articles and content revisions in SQLite
+  → route stories from any source to other topics they match (keywords, then batched Gemini)
   → drop articles already queued/delivered to each destination
   → score against interests, products, geography and exclusions
   → ask Gemini about borderline relevance only (one batched call)
@@ -54,7 +55,7 @@ digest:
     exclude: ["sponsored"]
 ```
 
-A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its sources.
+A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its own sources (routed stories still have to be picked by routing).
 
 YAML keywords seed the persistent keyword store once; later edits use commands:
 
@@ -74,6 +75,29 @@ YAML keywords seed the persistent keyword store once; later edits use commands:
 !osint asn AS13335
 !version                        version, commit and uptime of the running bot
 ```
+
+### Sources and routing
+
+Every site is listed once in [config/sources.yaml](config/sources.yaml) (private ones in `config/sources.local.yaml`). A source's `topics` always get its stories; a topic file's own `sources:` list still works too.
+
+```yaml
+  - name: "BleepingComputer"
+    url: "https://www.bleepingcomputer.com/feed/"
+    topics: ["Cybersecurity News"]
+  - name: "BoM Queensland Warnings"
+    url: "http://www.bom.gov.au/fwo/IDZ00056.warnings_qld.xml"
+    topics: ["SEQ Weather Alerts"]
+    share: false          # never routed to other topics
+```
+
+A topic with a `description` is **routed**: it also gets matching stories from every other source. After each collection, stories from the last `max_age_hours` (24) are offered to each routed topic:
+
+- a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost;
+- the rest go to Gemini at most every `interval_minutes` (60), `ai_batch_size` (40) headlines per call, within `max_ai_calls_per_day` (24, rolling). Gemini can only pick from the routed topics' names; it never sets a channel.
+
+A story is routed to at most `max_topics_per_story` (1) extra topics, and once posted in a channel it isn't posted there again. Topics without a description (Ham Radio, Solar, Government Advisories, SEQ Weather) only see their own sources. Whole-page sources and warnings set `share: false`.
+
+`digest.routing.ai` starts as `shadow`: Gemini decides but the bot only logs `Routing (shadow) would add ...`. Check those decisions in the logs, then set `ai: on`. `ai: off` keeps keyword routing only; `routing: false` turns routing off.
 
 ### Urgent stories
 

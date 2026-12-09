@@ -129,7 +129,7 @@ class ArticleStore:
         cutoff = time.time() - max_age_days * 86400 if max_age_days else 0.0
         with self.connect() as db:
             rows = db.execute(
-                """SELECT a.* FROM articles a JOIN topic_articles t ON t.article=a.id
+                """SELECT a.*, t.routed FROM articles a JOIN topic_articles t ON t.article=a.id
                 WHERE t.topic=? AND a.collected>=?
                 AND (t.state!='rejected' OR t.profile!=? OR t.profile IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM articles newer
@@ -151,7 +151,65 @@ class ArticleStore:
             summary_key=row["summary_key"],
             collected=row["collected"],
         )
+        if "routed" in row.keys() and row["routed"]:
+            data["routed"] = row["routed"]
         return data
+
+    def route_candidates(self, since: float) -> list[dict]:
+        """Latest versions collected since *since* that routing hasn't decided yet.
+
+        Each article carries ``linked``: the topics it already belongs to.
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT a.*, (SELECT group_concat(t.topic, char(31)) FROM topic_articles t
+                    WHERE t.article=a.id) AS linked
+                FROM articles a WHERE a.collected>=?
+                AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.article=a.id)
+                AND NOT EXISTS (SELECT 1 FROM articles newer
+                    WHERE newer.identity=a.identity AND newer.collected>a.collected)
+                ORDER BY a.collected DESC""",
+                (since,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            article = self._article(row)
+            article["linked"] = [t for t in (row["linked"] or "").split("\x1f") if t]
+            out.append(article)
+        return out
+
+    def route(
+        self,
+        article: str,
+        topics: list[tuple[str, str]],
+        state: str | None,
+        shadow: list | None = None,
+    ) -> int:
+        """Link *article* to each (topic, reason) and record the routing decision.
+
+        A topic the article already belongs to keeps its existing row. With no
+        *state* the decision stays open (routing will look at it again).
+        *shadow* records what AI routing would have done without acting on it.
+        """
+        added = 0
+        with self.connect() as db:
+            for topic, reason in topics:
+                cur = db.execute(
+                    "INSERT OR IGNORE INTO topic_articles(topic,article,routed) VALUES(?,?,?)",
+                    (topic, article, reason[:200]),
+                )
+                added += cur.rowcount
+            if state is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO routes(article,state,topics,decided) VALUES(?,?,?,?)",
+                    (
+                        article,
+                        state,
+                        json.dumps({"routed": topics, "shadow": shadow or []}),
+                        time.time(),
+                    ),
+                )
+        return added
 
     def decision(
         self, topic: str, article: str, profile: str, state: str, score: float, reasons: list[str]
@@ -421,6 +479,7 @@ class ArticleStore:
                 db.execute("DELETE FROM message_articles WHERE article=?", (article,))
                 db.execute("DELETE FROM message_stories WHERE article=?", (article,))
                 db.execute("DELETE FROM topic_articles WHERE article=?", (article,))
+                db.execute("DELETE FROM routes WHERE article=?", (article,))
                 db.execute("DELETE FROM articles WHERE id=?", (article,))
             db.execute(
                 "DELETE FROM outbox WHERE state='delivered' AND created<? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE outbox=outbox.id)",

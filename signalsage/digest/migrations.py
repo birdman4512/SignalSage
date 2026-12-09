@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -39,6 +39,13 @@ MIGRATIONS: dict[int, str] = {
         CREATE TABLE IF NOT EXISTS runs (
             id INTEGER PRIMARY KEY, topic TEXT, started REAL, metrics TEXT);
     """,
+    # Story routing: a story from any source can be linked to another topic.
+    # topic_articles.routed holds why (so publish doesn't re-judge it), and
+    # routes records that a story has been considered, so it's routed once.
+    2: """
+        CREATE TABLE IF NOT EXISTS routes (
+            article TEXT PRIMARY KEY, state TEXT NOT NULL, topics TEXT, decided REAL NOT NULL);
+    """,
 }
 
 
@@ -53,6 +60,10 @@ def migrate(db: sqlite3.Connection) -> None:
         )
     for version in range(current + 1, SCHEMA_VERSION + 1):
         db.executescript(MIGRATIONS[version])
+        if version == 2:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(topic_articles)")}
+            if "routed" not in columns:
+                db.execute("ALTER TABLE topic_articles ADD COLUMN routed TEXT")
         if row is None and version == 1:
             db.execute("INSERT INTO schema_version(version) VALUES(?)", (version,))
         else:
