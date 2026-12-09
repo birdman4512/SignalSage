@@ -1,9 +1,11 @@
 """Google Gemini backend (free tier available via Google AI Studio)."""
 
 import asyncio
+import functools
 import logging
 import re
 import time
+from collections import deque
 from pathlib import Path
 
 import httpx
@@ -44,7 +46,9 @@ _TRANSCRIBE_PROMPT = (
     "Leave out advertisements and sponsor reads."
 )
 _MAX_RETRIES = 2
-_EMBED_SECONDS_PER_TEXT = 0.75  # 80 texts a minute, under the free tier's 100
+# The embedding free tier allows 100 texts per rolling minute (each text in a
+# batch counts as a request); stay under it with some margin.
+_EMBED_TEXTS_PER_MINUTE = 80
 
 
 def _clean_schema(schema):
@@ -110,7 +114,7 @@ class GeminiLLM(BaseLLM):
         # behind (or count against the spacing of) generateContent calls.
         self.embedding_model = embedding_model.removeprefix("models/")
         self._embed_lock = asyncio.Lock()
-        self._embed_ready = 0.0
+        self._embed_sent: deque[tuple[float, int]] = deque()
         logger.info("Gemini LLM: model=%s min_interval=%.1fs", self.model, self.min_interval)
 
     def _payload(self, system: str, user: str, max_tokens: int, json_mode: bool, json_schema):
@@ -207,10 +211,17 @@ class GeminiLLM(BaseLLM):
             raise RuntimeError(f"Gemini returned no text (finishReason={reason})")
         return text
 
-    async def _wait_embed_turn(self) -> None:
-        wait = self._embed_ready - time.monotonic()
-        if wait > 0:
-            await asyncio.sleep(wait)
+    async def _wait_embed_turn(self, count: int) -> None:
+        """Wait until *count* more texts fit in the rolling one-minute window."""
+        count = min(count, _EMBED_TEXTS_PER_MINUTE)
+        while True:
+            now = time.monotonic()
+            while self._embed_sent and self._embed_sent[0][0] <= now - 60:
+                self._embed_sent.popleft()
+            if sum(n for _, n in self._embed_sent) + count <= _EMBED_TEXTS_PER_MINUTE:
+                self._embed_sent.append((now, count))
+                return
+            await asyncio.sleep(self._embed_sent[0][0] + 60 - now + 0.1)
 
     async def embed(self, texts: list[str], dimensions: int = 256) -> list[list[float]]:
         """One embedding per text, in order, from a single batchEmbedContents call.
@@ -236,21 +247,13 @@ class GeminiLLM(BaseLLM):
         }
         url = f"{API_BASE}/{model}:batchEmbedContents"
         async with self._embed_lock:
+            wait = functools.partial(self._wait_embed_turn, len(texts))
             try:
-                try:
-                    if self._client is not None:
-                        data = await self._post(
-                            self._client, payload, url=url, wait=self._wait_embed_turn
-                        )
-                    else:
-                        async with httpx.AsyncClient() as client:
-                            data = await self._post(
-                                client, payload, url=url, wait=self._wait_embed_turn
-                            )
-                finally:
-                    # The free tier counts each text as a request (100 a
-                    # minute), so space the next call by this one's size.
-                    self._embed_ready = time.monotonic() + len(texts) * _EMBED_SECONDS_PER_TEXT
+                if self._client is not None:
+                    data = await self._post(self._client, payload, url=url, wait=wait)
+                else:
+                    async with httpx.AsyncClient() as client:
+                        data = await self._post(client, payload, url=url, wait=wait)
             except httpx.TimeoutException:
                 raise RuntimeError(f"Gemini embedding request timed out after {self.timeout}s")
             except httpx.TransportError as exc:
