@@ -21,15 +21,18 @@ sources:
   - name: "MIT Technology Review"
     url: "https://www.technologyreview.com/feed/"
     topics: ["AI & ML News"]
-  - name: "r/MachineLearning"
-    url: "https://www.reddit.com/r/MachineLearning/.rss"
-    topics: ["AI & ML News"]
-  - name: "r/LocalLLaMA"
-    url: "https://www.reddit.com/r/LocalLLaMA/.rss"
-    topics: ["AI & ML News"]
-  - name: "r/artificial"
-    url: "https://www.reddit.com/r/artificial/.rss"
-    topics: ["AI & ML News"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/MachineLearning"
+  #   url: "https://www.reddit.com/r/MachineLearning/.rss"
+  #   topics: ["AI & ML News"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/LocalLLaMA"
+  #   url: "https://www.reddit.com/r/LocalLLaMA/.rss"
+  #   topics: ["AI & ML News"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/artificial"
+  #   url: "https://www.reddit.com/r/artificial/.rss"
+  #   topics: ["AI & ML News"]
   - name: "Simon Willison"
     url: "https://simonwillison.net/atom/everything/"
     topics: ["AI & ML News"]
@@ -91,9 +94,10 @@ sources:
   - name: "SBS News"
     url: "https://www.sbs.com.au/news/feed"
     topics: ["General News"]
-  - name: "Reddit News"
-    url: "https://www.reddit.com/r/news/.rss"
-    topics: ["General News"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "Reddit News"
+  #   url: "https://www.reddit.com/r/news/.rss"
+  #   topics: ["General News"]
   - name: "Brisbane Times"
     url: "https://www.brisbanetimes.com.au/rss/feed.xml"
     topics: ["General News"]
@@ -133,9 +137,10 @@ sources:
     url: "https://radio-propagation.net/"
     topics: ["Ham Radio News", "Solar & Propagation"]
     share: false
-  - name: "Reddit: Amateur Radio"
-    url: "https://www.reddit.com/r/amateurradio/new/.rss"
-    topics: ["Ham Radio News"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "Reddit: Amateur Radio"
+  #   url: "https://www.reddit.com/r/amateurradio/new/.rss"
+  #   topics: ["Ham Radio News"]
   - name: "AMSAT News"
     url: "https://www.amsat.org/feed/"
     topics: ["Ham Radio News"]
@@ -150,21 +155,26 @@ sources:
     topics: ["Ham Radio News"]
 
   # ── Security Community ──────────────────────────────────────────
-  - name: "r/netsec"
-    url: "https://www.reddit.com/r/netsec/.rss"
-    topics: ["Security Community"]
-  - name: "r/cybersecurity"
-    url: "https://www.reddit.com/r/cybersecurity/.rss"
-    topics: ["Security Community"]
-  - name: "r/dfir"
-    url: "https://www.reddit.com/r/dfir/.rss"
-    topics: ["Security Community"]
-  - name: "r/InfoSecNews"
-    url: "https://www.reddit.com/r/InfoSecNews/.rss"
-    topics: ["Security Community"]
-  - name: "r/Security"
-    url: "https://www.reddit.com/r/Security/.rss"
-    topics: ["Security Community"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/netsec"
+  #   url: "https://www.reddit.com/r/netsec/.rss"
+  #   topics: ["Security Community"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/cybersecurity"
+  #   url: "https://www.reddit.com/r/cybersecurity/.rss"
+  #   topics: ["Security Community"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/dfir"
+  #   url: "https://www.reddit.com/r/dfir/.rss"
+  #   topics: ["Security Community"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/InfoSecNews"
+  #   url: "https://www.reddit.com/r/InfoSecNews/.rss"
+  #   topics: ["Security Community"]
+  # Paused: Reddit blocks cloud IPs (429). Re-enable once REDDIT_CLIENT_ID/SECRET/USERNAME are set.
+  # - name: "r/Security"
+  #   url: "https://www.reddit.com/r/Security/.rss"
+  #   topics: ["Security Community"]
   - name: "Security Now (podcast)"
     url: "https://feeds.twit.tv/sn.xml"
     # GRC publishes a human transcript of every episode, usually a few days

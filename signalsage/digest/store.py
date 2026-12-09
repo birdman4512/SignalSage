@@ -696,12 +696,19 @@ class ArticleStore:
                 (time.time() - 14 * 86400,),
             )
 
-    def source_health(self, stale_days: int = 14) -> dict:
-        """Return failing and stale sources across topics."""
+    def source_health(self, stale_days: int = 14, retired_days: int = 2) -> dict:
+        """Return failing and stale sources across topics.
+
+        Sources not attempted for ``retired_days`` have been removed from the
+        config (collection tries every source at least hourly), so they are left out.
+        """
         stale_cutoff = time.time() - stale_days * 86400
+        retired_cutoff = time.time() - retired_days * 86400
         with self.connect() as db:
             rows = db.execute(
-                "SELECT topic, url, last_success, last_attempt, status, error, last_new_item FROM sources ORDER BY topic, url"
+                "SELECT topic, url, last_success, last_attempt, status, error, last_new_item FROM sources "
+                "WHERE last_attempt IS NULL OR last_attempt>=? ORDER BY topic, url",
+                (retired_cutoff,),
             ).fetchall()
         failing: list[dict] = []
         stale: list[dict] = []
