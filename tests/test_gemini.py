@@ -238,3 +238,24 @@ async def test_embed_rejects_a_short_reply():
     )
     with pytest.raises(ValueError):
         await _llm().embed(["a", "b"])
+
+
+async def test_embed_pacing_keeps_a_rolling_minute_under_the_limit(monkeypatch):
+    import signalsage.llm.gemini as gemini
+
+    clock = [1000.0]
+    slept: list[float] = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(gemini.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gemini.asyncio, "sleep", fake_sleep)
+    llm = _llm()
+    await llm._wait_embed_turn(50)
+    clock[0] += 5
+    await llm._wait_embed_turn(50)  # 100 in a minute would exceed 80: waits
+    assert slept and clock[0] >= 1060
+    await llm._wait_embed_turn(20)  # 50 + 20 in the window: no wait
+    assert len(slept) == 1
