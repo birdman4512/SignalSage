@@ -134,13 +134,18 @@ digest:
   # topic that has a `description`, in three stages:
   #   1. keywords: a topic keyword in the headline (no model calls);
   #   2. every interval_minutes, embeddings (gemini_embedding_model, its own
-  #      quota) compare stories with each topic's description: similarity at or
-  #      above similarity_route routes, below similarity_skip rules a topic out;
+  #      quota) compare each story with what every topic carries: the average of
+  #      its own sources' stories from the last example_days (topics need
+  #      min_examples first). A story routes to a topic when it's as close as
+  #      that topic's typical story AND closer to it than to any other topic
+  #      (including its own) by margin_route; near misses (within
+  #      margin_uncertain) go on to stage 3, the rest are ruled out;
   #   3. what's left goes to Gemini in batches to pick topics from that list.
   # Each stage: off; shadow = decide but only log ("Routing (shadow) ...:
   # keywords → ...; AI → ...; embeddings → ...") and record; on = act.
-  # `routing: false` turns it all off. The log also prints the similarity spread
-  # each pass, for tuning thresholds. Generic keywords ("cve") match far too
+  # `routing: false` turns it all off. The log also prints the spread of "leads"
+  # (how much closer a story is to its best other topic) each pass, for tuning
+  # the margins. Generic keywords ("cve") match far too
   # much for routing, so keep `keywords` in shadow unless a topic's are specific.
   routing:
     keywords: shadow
@@ -148,8 +153,10 @@ digest:
     ai: shadow
     interval_minutes: 60
     max_topics_per_story: 1        # extra topics a story can be routed to
-    similarity_route: 0.80
-    similarity_skip: 0.65
+    margin_route: 0.03
+    margin_uncertain: 0.02
+    min_examples: 20               # embedded stories a topic needs before stage 2 judges it
+    example_days: 7
     embed_batch_size: 50           # stories per embedding call; calls are paced to the
     max_embed_per_pass: 200        #   free tier's 100 stories/minute; newest first
     max_embed_stories_per_day: 900 # rolling 24 h; the free tier counts each story

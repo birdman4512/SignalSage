@@ -93,7 +93,7 @@ Every site is listed once in [config/sources.yaml](config/sources.yaml) (private
 A topic with a `description` is **routed**: it also gets matching stories from every other source. After each collection, stories from the last `max_age_hours` (24) are offered to each routed topic:
 
 1. **Keywords:** a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost. Generic keywords (`cve`) match far too much for this, so the stage starts in shadow.
-2. **Embeddings:** every `interval_minutes` (60), the rest are compared by meaning with each topic's description (`gemini_embedding_model`, up to 100 stories per call, on the embedding model's own quota). Similarity at or above `similarity_route` (0.80) routes; below `similarity_skip` (0.65) rules a topic out.
+2. **Embeddings:** every `interval_minutes` (60), stories are compared by meaning (`gemini_embedding_model`, on its own quota) with what each topic actually carries: the average of its own sources' stories from the last `example_days` (7). A story routes to a topic when it's as close as that topic's typical story **and** closer to it than to any other topic, including the one it came from, by `margin_route` (0.03). Near misses (within `margin_uncertain`, 0.02) go to stage 3; the rest are ruled out. A topic needs `min_examples` (20) embedded stories before this stage judges it; until then its stories go to stage 3.
 3. **Gemini:** only the uncertain middle goes to the chat model, `ai_batch_size` (40) headlines per call, within `max_ai_calls_per_day` (24, rolling). It can only pick from the routed topics' names; it never sets a channel.
 
 A story is routed to at most `max_topics_per_story` (1) extra topics, and once posted in a channel it isn't posted there again. Topics without a description (Ham Radio, Solar, Government Advisories, SEQ Weather) only see their own sources. Whole-page sources and warnings set `share: false`.
@@ -102,10 +102,10 @@ All three stages start in `shadow` mode (`digest.routing.keywords`, `embeddings`
 
 ```text
 Routing (shadow) 'Home router flaw lets attackers in': AI → Vulnerability Alerts; embeddings → none (best 0.74); unsure: Vulnerability Alerts
-Routing embeddings: 212 stories, best similarity p50 0.58, p90 0.71, max 0.86
+Routing embeddings: 180 stories; 9/12 topics have enough examples (...); best lead p50 -0.04, p90 +0.02, max +0.09
 ```
 
-Watch those for a few days (`docker compose logs | grep Routing`), adjust the two thresholds to the similarity spread you see, then set `embeddings: on` and `ai: on` (in `config/config.local.yaml`). `off` disables a stage; `routing: false` turns routing off.
+Watch those for a few days (`docker compose logs | grep Routing`), adjust the margins to the lead spread you see, then set `embeddings: on` and `ai: on` (in `config/config.local.yaml`). `off` disables a stage; `routing: false` turns routing off.
 
 ### Urgent stories
 

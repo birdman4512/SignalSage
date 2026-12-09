@@ -193,6 +193,24 @@ class ArticleStore:
                     out[article] = array("f", blob).tolist()
         return out
 
+    def topic_examples(
+        self, topic: str, model: str, since: float, limit: int = 300
+    ) -> list[list[float]]:
+        """Embeddings of *topic*'s recent stories from its own sources.
+
+        Routed stories are left out, so routing never learns from itself.
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT e.vector FROM topic_articles t
+                JOIN embeddings e ON e.article=t.article AND e.model=?
+                JOIN articles a ON a.id=t.article
+                WHERE t.topic=? AND t.routed IS NULL AND a.collected>=?
+                ORDER BY a.collected DESC LIMIT ?""",
+                (model, topic, since, limit),
+            ).fetchall()
+        return [array("f", row[0]).tolist() for row in rows]
+
     def save_embeddings(self, model: str, vectors: dict[str, list[float]]) -> None:
         now = time.time()
         with self.connect() as db:

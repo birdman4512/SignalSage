@@ -85,24 +85,22 @@ def validate_config(config: dict) -> dict:
                 value = str(routing.get(stage, "shadow")).strip().lower()
                 if value not in ("off", "shadow", "on"):
                     raise ConfigError(f"digest.routing.{stage} must be one of: off, shadow, on")
-            for key in ("similarity_route", "similarity_skip"):
-                value = routing.get(key, 0.5)
+            for key in ("margin_route", "margin_uncertain"):
+                value = routing.get(key, 0.0)
                 if (
                     not isinstance(value, (int, float))
                     or isinstance(value, bool)
-                    or not -1 <= value <= 1
+                    or not 0 <= value <= 1
                 ):
-                    raise ConfigError(f"digest.routing.{key} must be a number from -1 to 1")
-            if float(routing.get("similarity_skip", 0.65)) > float(
-                routing.get("similarity_route", 0.80)
-            ):
-                raise ConfigError("digest.routing.similarity_skip must not exceed similarity_route")
+                    raise ConfigError(f"digest.routing.{key} must be a number from 0 to 1")
             for key in (
                 "interval_minutes",
                 "max_topics_per_story",
                 "ai_batch_size",
                 "max_age_hours",
                 "embed_batch_size",
+                "min_examples",
+                "example_days",
             ):
                 if key in routing:
                     _positive_number(routing[key], f"digest.routing.{key}")
