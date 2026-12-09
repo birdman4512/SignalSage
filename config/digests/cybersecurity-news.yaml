@@ -1,31 +1,9 @@
 # One digest topic per file. See template.yaml.example for the full field reference.
 name: "Cybersecurity News"
+description: "Cybersecurity news: breaches, cyberattacks, ransomware, zero-days, threat actors and security policy."
 tags: [cybernews, secnews]      # !digest cybernews
 schedule: "0 8,12,16 * * *"      # 8am, noon, 4pm (Sat skips 8am, Sun quiet)
 top_stories_count: 5
 keywords: ["zero-day", "breach", "apt", "cve", "exploit"]
 exclude_keywords: []
 digest_channel: "#news"
-sources:
-  - name: "The Hacker News"
-    url: "https://feeds.feedburner.com/TheHackersNews"
-  - name: "BleepingComputer"
-    url: "https://www.bleepingcomputer.com/feed/"
-  - name: "Dark Reading"
-    url: "https://www.darkreading.com/rss.xml"
-  - name: "The Record"
-    url: "https://therecord.media/feed"
-  - name: "Infosecurity Magazine"
-    url: "https://www.infosecurity-magazine.com/rss/news/"
-  - name: "CyberScoop"
-    url: "https://www.cyberscoop.com/feed/"
-  - name: "The Register Security"
-    url: "https://www.theregister.com/security/headlines.atom"
-  - name: "iTnews Security"  # Australian
-    url: "https://www.itnews.com.au/RSS/rss.ashx?type=Category&ID=37"
-  - name: "Risky Bulletin"
-    url: "https://news.risky.biz/rss/"
-  - name: "Help Net Security"
-    url: "https://www.helpnetsecurity.com/feed/"
-  - name: "Troy Hunt"
-    url: "https://www.troyhunt.com/rss/"

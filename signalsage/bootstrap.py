@@ -77,4 +77,5 @@ def build_llm(digest: dict) -> BaseLLM | None:
         temperature=float(digest.get("temperature", 0)),
         min_interval=float(digest.get("gemini_min_interval", 6)),
         thinking_budget=None if budget is None or budget == "" else int(budget),
+        embedding_model=digest.get("gemini_embedding_model") or "gemini-embedding-001",
     )

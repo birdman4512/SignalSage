@@ -1,19 +1,9 @@
 # One digest topic per file. See template.yaml.example for the full field reference.
 name: "General News"
+description: "Major Australian news: national events, politics, emergencies and breaking stories in Australia."
 tags: [news, aus, australia]    # !digest news
 schedule: "0 8,12,16 * * *"      # 8am, noon, 4pm (Sat skips 8am, Sun quiet)
 top_stories_count: 5
 keywords: ["australia", "breaking", "emergency"]
 exclude_keywords: []
 digest_channel: "#news"
-sources:
-  - name: "ABC News"
-    url: "https://www.abc.net.au/news/feed/51120/rss.xml"
-  - name: "Guardian Australia"
-    url: "https://www.theguardian.com/australia-news/rss"
-  - name: "SBS News"
-    url: "https://www.sbs.com.au/news/feed"
-  - name: "Reddit News"
-    url: "https://www.reddit.com/r/news/.rss"
-  - name: "Brisbane Times"
-    url: "https://www.brisbanetimes.com.au/rss/feed.xml"

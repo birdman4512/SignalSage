@@ -1,0 +1,308 @@
+# Central source list: every site the bot collects from.
+#
+# topics: the topics that always get this source's stories (as a topic's own
+#         `sources:` list did). Leave it out and the source only feeds routing.
+# share:  false keeps the source's stories out of routing, so only its own
+#         topics see them (e.g. weather warnings). Default true.
+#
+# Routing (digest.routing in config.yaml) offers every shared story to each
+# topic with a `description`. Clear keyword matches are routed straight away;
+# the rest are batched to Gemini, which may only pick from those topics.
+# Private sources go in sources.local.yaml (gitignored), same format.
+sources:
+
+  # ── AI & ML News ────────────────────────────────────────────────
+  - name: "The Verge AI"
+    url: "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml"
+    topics: ["AI & ML News"]
+  - name: "Ars Technica AI"
+    url: "https://arstechnica.com/tag/ai/feed/"
+    topics: ["AI & ML News"]
+  - name: "MIT Technology Review"
+    url: "https://www.technologyreview.com/feed/"
+    topics: ["AI & ML News"]
+  - name: "r/MachineLearning"
+    url: "https://www.reddit.com/r/MachineLearning/.rss"
+    topics: ["AI & ML News"]
+  - name: "r/LocalLLaMA"
+    url: "https://www.reddit.com/r/LocalLLaMA/.rss"
+    topics: ["AI & ML News"]
+  - name: "r/artificial"
+    url: "https://www.reddit.com/r/artificial/.rss"
+    topics: ["AI & ML News"]
+  - name: "Simon Willison"
+    url: "https://simonwillison.net/atom/everything/"
+    topics: ["AI & ML News"]
+  - name: "The Decoder"
+    url: "https://the-decoder.com/feed/"
+    topics: ["AI & ML News"]
+  - name: "OpenAI News"
+    url: "https://openai.com/news/rss.xml"
+    topics: ["AI & ML News"]
+  - name: "Google DeepMind"
+    url: "https://deepmind.google/blog/rss.xml"
+    topics: ["AI & ML News"]
+  - name: "Hugging Face Blog"
+    url: "https://huggingface.co/blog/feed.xml"
+    topics: ["AI & ML News"]
+
+  # ── Cybersecurity News ──────────────────────────────────────────
+  - name: "The Hacker News"
+    url: "https://feeds.feedburner.com/TheHackersNews"
+    topics: ["Cybersecurity News"]
+  - name: "BleepingComputer"
+    url: "https://www.bleepingcomputer.com/feed/"
+    topics: ["Cybersecurity News"]
+  - name: "Dark Reading"
+    url: "https://www.darkreading.com/rss.xml"
+    topics: ["Cybersecurity News"]
+  - name: "The Record"
+    url: "https://therecord.media/feed"
+    topics: ["Cybersecurity News"]
+  - name: "Infosecurity Magazine"
+    url: "https://www.infosecurity-magazine.com/rss/news/"
+    topics: ["Cybersecurity News"]
+  - name: "CyberScoop"
+    url: "https://www.cyberscoop.com/feed/"
+    topics: ["Cybersecurity News"]
+  - name: "The Register Security"
+    url: "https://www.theregister.com/security/headlines.atom"
+    topics: ["Cybersecurity News"]
+  - name: "iTnews Security"  # Australian
+    url: "https://www.itnews.com.au/RSS/rss.ashx?type=Category&ID=37"
+    topics: ["Cybersecurity News"]
+  - name: "Risky Bulletin"
+    url: "https://news.risky.biz/rss/"
+    topics: ["Cybersecurity News"]
+  - name: "Help Net Security"
+    url: "https://www.helpnetsecurity.com/feed/"
+    topics: ["Cybersecurity News"]
+  - name: "Troy Hunt"
+    url: "https://www.troyhunt.com/rss/"
+    topics: ["Cybersecurity News"]
+
+  # ── General News ────────────────────────────────────────────────
+  - name: "ABC News"
+    url: "https://www.abc.net.au/news/feed/51120/rss.xml"
+    topics: ["General News"]
+  - name: "Guardian Australia"
+    url: "https://www.theguardian.com/australia-news/rss"
+    topics: ["General News"]
+  - name: "SBS News"
+    url: "https://www.sbs.com.au/news/feed"
+    topics: ["General News"]
+  - name: "Reddit News"
+    url: "https://www.reddit.com/r/news/.rss"
+    topics: ["General News"]
+  - name: "Brisbane Times"
+    url: "https://www.brisbanetimes.com.au/rss/feed.xml"
+    topics: ["General News"]
+
+  # ── Government Advisories ───────────────────────────────────────
+  - name: "CISA Advisories"
+    url: "https://www.cisa.gov/cybersecurity-advisories/all.xml"
+    topics: ["Government Advisories", "Vulnerability Alerts"]
+  - name: "NCSC (UK)"
+    url: "https://www.ncsc.gov.uk/api/1/services/v1/news-rss-feed.xml"
+    topics: ["Government Advisories"]
+  - name: "NCSC (UK) Blog"
+    url: "https://www.ncsc.gov.uk/api/1/services/v1/blog-post-rss-feed.xml"
+    topics: ["Government Advisories"]
+  - name: "SANS Internet Storm Center"
+    url: "https://isc.sans.edu/rssfeed_full.xml"
+    topics: ["Government Advisories"]
+  # cyber.gov.au's own feeds (/rss/alerts, /rss/advisories) sit behind Akamai,
+  # which blocks cloud-provider IPs, so a cloud-hosted bot can't fetch them.
+  # ACSC/ASD alerts are covered through news coverage of them instead (joint
+  # ASD advisories also appear in the CISA feed above).
+  - name: "ACSC & ASD in the news"
+    url: "https://news.google.com/rss/search?q=%22Australian%20Cyber%20Security%20Centre%22%20OR%20%22Australian%20Signals%20Directorate%22%20OR%20ACSC%20when%3A7d&hl=en-AU&gl=AU&ceid=AU%3Aen"
+    topics: ["Government Advisories"]
+
+  # ── Ham Radio News ──────────────────────────────────────────────
+  - name: "ARRL News"
+    url: "https://www.arrl.org/news/rss"
+    topics: ["Ham Radio News"]
+  - name: "DX World"
+    url: "https://dx-world.net/feed/"
+    topics: ["Ham Radio News"]
+  - name: "RSGB News"
+    url: "https://rsgb.org/main/feed/"
+    topics: ["Ham Radio News"]
+  - name: "Radio Propagation Reports"
+    url: "https://radio-propagation.net/"
+    topics: ["Ham Radio News", "Solar & Propagation"]
+    share: false
+  - name: "Reddit: Amateur Radio"
+    url: "https://www.reddit.com/r/amateurradio/new/.rss"
+    topics: ["Ham Radio News"]
+  - name: "AMSAT News"
+    url: "https://www.amsat.org/feed/"
+    topics: ["Ham Radio News"]
+  - name: "Amateur Radio Newsline"
+    url: "https://www.arnewsline.org/?format=rss"
+    topics: ["Ham Radio News"]
+  - name: "Hackaday Radio Hacks"
+    url: "https://hackaday.com/category/radio-hacks/feed/"
+    topics: ["Ham Radio News"]
+  - name: "RTL-SDR Blog"
+    url: "https://www.rtl-sdr.com/feed/"
+    topics: ["Ham Radio News"]
+
+  # ── Security Community ──────────────────────────────────────────
+  - name: "r/netsec"
+    url: "https://www.reddit.com/r/netsec/.rss"
+    topics: ["Security Community"]
+  - name: "r/cybersecurity"
+    url: "https://www.reddit.com/r/cybersecurity/.rss"
+    topics: ["Security Community"]
+  - name: "r/dfir"
+    url: "https://www.reddit.com/r/dfir/.rss"
+    topics: ["Security Community"]
+  - name: "r/InfoSecNews"
+    url: "https://www.reddit.com/r/InfoSecNews/.rss"
+    topics: ["Security Community"]
+  - name: "r/Security"
+    url: "https://www.reddit.com/r/Security/.rss"
+    topics: ["Security Community"]
+  - name: "Security Now (podcast)"
+    url: "https://feeds.twit.tv/sn.xml"
+    # GRC publishes a human transcript of every episode, usually a few days
+    # after it airs. Used instead of audio transcription; the episode waits for it
+    # (digest.transcript_wait_days) before falling back to the show notes.
+    transcript_url: "https://www.grc.com/sn/sn-{episode}.txt"
+    episode_pattern: "SN\\s*(\\d+)"   # "SN 1097: ..." -> 1097
+    topics: ["Security Community"]
+  - name: "Risky Business (podcast)"
+    url: "https://risky.biz/feeds/risky-business/"
+    topics: ["Security Community"]
+  - name: "Lobsters security"
+    url: "https://lobste.rs/t/security.rss"
+    topics: ["Security Community"]
+
+  # Warnings and whole-page reports (a new "story" every fetch) stay with
+  # their own topics: share: false keeps them out of routing.
+  # ── SEQ Weather Alerts ──────────────────────────────────────────
+  - name: "BoM Queensland Warnings"
+    url: "http://www.bom.gov.au/fwo/IDZ00056.warnings_qld.xml"
+    topics: ["SEQ Weather Alerts", "World News"]
+    share: false
+
+  # ── Solar & Propagation ─────────────────────────────────────────
+  - name: "Solar Terrestrial Activity Report"
+    url: "https://solen.info/solar/index.html"
+    topics: ["Solar & Propagation"]
+    share: false
+  - name: "HamQSL Solar Data"
+    url: "https://www.hamqsl.com/solar.html"
+    image_url: "https://www.hamqsl.com/solarn0nbh.php"
+    topics: ["Solar & Propagation"]
+    share: false
+  - name: "QSL.net Propagation"
+    url: "https://dx.qsl.net/propagation/propagation.html"
+    topics: ["Solar & Propagation"]
+    share: false
+  - name: "NOAA SWPC 3-Day Forecast"
+    url: "https://services.swpc.noaa.gov/text/3-day-forecast.txt"
+    # BOM's HF page itself is JavaScript-rendered (no readable text), but its
+    # Australasian T-index map is a plain image and still worth attaching.
+    image_url: "https://www.sws.bom.gov.au/Images/HF%20Systems/Australasia/T%20Index/ANZTIndexMap.gif"
+    topics: ["Solar & Propagation"]
+    share: false
+
+  # ── Technology ──────────────────────────────────────────────────
+  - name: "Ars Technica"
+    url: "https://feeds.arstechnica.com/arstechnica/index"
+    topics: ["Technology"]
+  - name: "Hacker News (200+ points)"
+    url: "https://hnrss.org/frontpage?points=200"
+    topics: ["Technology"]
+  - name: "Techmeme"
+    url: "https://www.techmeme.com/feed.xml"
+    topics: ["Technology"]
+  - name: "The Register"
+    url: "https://www.theregister.com/headlines.atom"
+    topics: ["Technology"]
+  - name: "iTnews"  # Australian
+    url: "https://www.itnews.com.au/RSS/rss.ashx"
+    topics: ["Technology"]
+  - name: "404 Media"
+    url: "https://www.404media.co/rss/"
+    topics: ["Technology"]
+
+  # ── Threat Intelligence ─────────────────────────────────────────
+  - name: "The DFIR Report"
+    url: "https://thedfirreport.com/feed/"
+    topics: ["Threat Intelligence"]
+  - name: "Krebs on Security"
+    url: "https://krebsonsecurity.com/feed/"
+    topics: ["Threat Intelligence"]
+  - name: "Schneier on Security"
+    url: "https://www.schneier.com/feed/atom/"
+    topics: ["Threat Intelligence"]
+  - name: "Sophos X-Ops"
+    url: "https://news.sophos.com/en-us/category/threat-research/feed/"
+    topics: ["Threat Intelligence"]
+
+  # ── Threat Research ─────────────────────────────────────────────
+  - name: "CrowdStrike Blog"
+    url: "https://www.crowdstrike.com/blog/feed/"
+    topics: ["Threat Research"]
+  - name: "Recorded Future"
+    url: "https://www.recordedfuture.com/feed"
+    topics: ["Threat Research"]
+  - name: "SentinelOne Labs"
+    url: "https://www.sentinelone.com/labs/feed/"
+    topics: ["Threat Research"]
+  - name: "Cisco Talos"
+    url: "https://blog.talosintelligence.com/rss/"
+    topics: ["Threat Research"]
+  - name: "Kaspersky Securelist"
+    url: "https://securelist.com/feed/"
+    topics: ["Threat Research"]
+  - name: "Check Point Research"
+    url: "https://research.checkpoint.com/feed/"
+    topics: ["Threat Research"]
+  - name: "Palo Alto Unit 42"
+    url: "https://unit42.paloaltonetworks.com/feed/"
+    topics: ["Threat Research"]
+  - name: "Microsoft Security Blog"
+    url: "https://www.microsoft.com/en-us/security/blog/feed/"
+    topics: ["Threat Research"]
+  - name: "ESET WeLiveSecurity"
+    url: "https://www.welivesecurity.com/en/feed/"
+    topics: ["Threat Research"]
+  - name: "Elastic Security Labs"
+    url: "https://www.elastic.co/security-labs/rss/feed.xml"
+    topics: ["Threat Research"]
+  - name: "Huntress"
+    url: "https://www.huntress.com/blog/rss.xml"
+    topics: ["Threat Research"]
+  - name: "watchTowr Labs"
+    url: "https://labs.watchtowr.com/rss/"
+    topics: ["Threat Research"]
+  - name: "Volexity"
+    url: "https://www.volexity.com/feed/"
+    topics: ["Threat Research"]
+
+  # ── Vulnerability Alerts ────────────────────────────────────────
+  - name: "CISA Known Exploited Vulnerabilities"
+    url: "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    topics: ["Vulnerability Alerts"]
+  - name: "CVEFeed.io High Severity"
+    url: "https://cvefeed.io/rssfeed/severity/high.xml"
+    topics: ["Vulnerability Alerts"]
+  - name: "Exploit-DB"
+    url: "https://www.exploit-db.com/rss.xml"
+    topics: ["Vulnerability Alerts"]
+
+  # ── World News ──────────────────────────────────────────────────
+  - name: "BBC World"
+    url: "https://feeds.bbci.co.uk/news/world/rss.xml"
+    topics: ["World News"]
+  - name: "Guardian World"
+    url: "https://www.theguardian.com/world/rss"
+    topics: ["World News"]
+  - name: "ABC Top Stories"
+    url: "https://www.abc.net.au/news/feed/45910/rss.xml"
+    topics: ["World News"]

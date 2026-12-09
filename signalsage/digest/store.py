@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 import uuid
+from array import array
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -129,7 +130,7 @@ class ArticleStore:
         cutoff = time.time() - max_age_days * 86400 if max_age_days else 0.0
         with self.connect() as db:
             rows = db.execute(
-                """SELECT a.* FROM articles a JOIN topic_articles t ON t.article=a.id
+                """SELECT a.*, t.routed FROM articles a JOIN topic_articles t ON t.article=a.id
                 WHERE t.topic=? AND a.collected>=?
                 AND (t.state!='rejected' OR t.profile!=? OR t.profile IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM articles newer
@@ -151,7 +152,87 @@ class ArticleStore:
             summary_key=row["summary_key"],
             collected=row["collected"],
         )
+        if "routed" in row.keys() and row["routed"]:
+            data["routed"] = row["routed"]
         return data
+
+    def route_candidates(self, since: float) -> list[dict]:
+        """Latest versions collected since *since* that routing hasn't decided yet.
+
+        Each article carries ``linked``: the topics it already belongs to.
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT a.*, (SELECT group_concat(t.topic, char(31)) FROM topic_articles t
+                    WHERE t.article=a.id) AS linked
+                FROM articles a WHERE a.collected>=?
+                AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.article=a.id)
+                AND NOT EXISTS (SELECT 1 FROM articles newer
+                    WHERE newer.identity=a.identity AND newer.collected>a.collected)
+                ORDER BY a.collected DESC""",
+                (since,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            article = self._article(row)
+            article["linked"] = [t for t in (row["linked"] or "").split("\x1f") if t]
+            out.append(article)
+        return out
+
+    def embeddings(self, articles: list[str], model: str) -> dict[str, list[float]]:
+        """Stored unit vectors for *articles* made by *model*."""
+        out: dict[str, list[float]] = {}
+        with self.connect() as db:
+            for start in range(0, len(articles), 500):
+                chunk = articles[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                for article, blob in db.execute(
+                    f"SELECT article, vector FROM embeddings WHERE model=? AND article IN ({marks})",
+                    (model, *chunk),
+                ):
+                    out[article] = array("f", blob).tolist()
+        return out
+
+    def save_embeddings(self, model: str, vectors: dict[str, list[float]]) -> None:
+        now = time.time()
+        with self.connect() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO embeddings(article,model,vector,created) VALUES(?,?,?,?)",
+                [(a, model, array("f", v).tobytes(), now) for a, v in vectors.items()],
+            )
+
+    def route(
+        self,
+        article: str,
+        topics: list[tuple[str, str]],
+        state: str | None,
+        detail: dict | None = None,
+    ) -> int:
+        """Link *article* to each (topic, reason) and record the routing decision.
+
+        A topic the article already belongs to keeps its existing row. With no
+        *state* the decision stays open (routing will look at it again).
+        *detail* records what shadow stages would have done, alongside it.
+        """
+        added = 0
+        with self.connect() as db:
+            for topic, reason in topics:
+                cur = db.execute(
+                    "INSERT OR IGNORE INTO topic_articles(topic,article,routed) VALUES(?,?,?)",
+                    (topic, article, reason[:200]),
+                )
+                added += cur.rowcount
+            if state is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO routes(article,state,topics,decided) VALUES(?,?,?,?)",
+                    (
+                        article,
+                        state,
+                        json.dumps({"routed": topics, **(detail or {})}),
+                        time.time(),
+                    ),
+                )
+        return added
 
     def decision(
         self, topic: str, article: str, profile: str, state: str, score: float, reasons: list[str]
@@ -421,12 +502,21 @@ class ArticleStore:
                 db.execute("DELETE FROM message_articles WHERE article=?", (article,))
                 db.execute("DELETE FROM message_stories WHERE article=?", (article,))
                 db.execute("DELETE FROM topic_articles WHERE article=?", (article,))
+                db.execute("DELETE FROM routes WHERE article=?", (article,))
+                db.execute("DELETE FROM embeddings WHERE article=?", (article,))
                 db.execute("DELETE FROM articles WHERE id=?", (article,))
             db.execute(
                 "DELETE FROM outbox WHERE state='delivered' AND created<? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE outbox=outbox.id)",
                 (cutoff,),
             )
             db.execute("DELETE FROM runs WHERE started<?", (cutoff,))
+            # Embeddings are only needed while a story is fresh, except for
+            # stories with feedback (they describe what readers like).
+            db.execute(
+                """DELETE FROM embeddings WHERE created<?
+                AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.article=embeddings.article)""",
+                (time.time() - 14 * 86400,),
+            )
 
     def status(self) -> dict:
         with self.connect() as db:

@@ -77,6 +77,37 @@ def validate_config(config: dict) -> dict:
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}")
         _post_mode(digest.get("post_mode"), "digest.post_mode")
+        routing = digest.get("routing")
+        if routing is not None and routing is not False:
+            if not isinstance(routing, dict):
+                raise ConfigError("digest.routing must be a mapping")
+            for stage in ("ai", "embeddings"):
+                value = str(routing.get(stage, "shadow")).strip().lower()
+                if value not in ("off", "shadow", "on"):
+                    raise ConfigError(f"digest.routing.{stage} must be one of: off, shadow, on")
+            for key in ("similarity_route", "similarity_skip"):
+                value = routing.get(key, 0.5)
+                if (
+                    not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not -1 <= value <= 1
+                ):
+                    raise ConfigError(f"digest.routing.{key} must be a number from -1 to 1")
+            if float(routing.get("similarity_skip", 0.65)) > float(
+                routing.get("similarity_route", 0.80)
+            ):
+                raise ConfigError("digest.routing.similarity_skip must not exceed similarity_route")
+            for key in (
+                "interval_minutes",
+                "max_topics_per_story",
+                "ai_batch_size",
+                "max_age_hours",
+            ):
+                if key in routing:
+                    _positive_number(routing[key], f"digest.routing.{key}")
+            for key in ("max_ai_calls_per_day", "max_embed_calls_per_day"):
+                if key in routing:
+                    _positive_number(routing[key], f"digest.routing.{key}", allow_zero=True)
         urgent = digest.get("urgent")
         if urgent:
             if not isinstance(urgent, dict):
@@ -130,12 +161,37 @@ def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
                         f"{path}.sources[{source_index}].link_pattern is invalid: {exc}"
                     ) from exc
         _post_mode(topic.get("post_mode"), f"{path}.post_mode")
+        description = topic.get("description")
+        if description is not None and not isinstance(description, str):
+            raise ConfigError(f"{path}.description must be text")
+        if name.startswith("_"):
+            raise ConfigError(f"{path}.name must not start with '_'")
         schedule = topic.get("schedule")
         if schedule and not topic.get("watch_mode"):
             try:
                 CronTrigger.from_crontab(str(schedule), timezone=timezone)
             except (TypeError, ValueError) as exc:
                 raise ConfigError(f"{path}.schedule is invalid: {schedule}") from exc
+    for index, source in enumerate(watchlist.get("sources") or []):
+        path = f"sources.yaml[{index}]"
+        if not isinstance(source, dict):
+            raise ConfigError(f"{path} must be a mapping")
+        if not str(source.get("url", "")).startswith(("http://", "https://")):
+            raise ConfigError(f"{path}.url must be HTTP(S)")
+        pinned = source.get("topics") or []
+        if not isinstance(pinned, list):
+            raise ConfigError(f"{path}.topics must be a list of topic names")
+        for topic_name in pinned:
+            if str(topic_name).casefold() not in names:
+                raise ConfigError(f"{path}.topics names an unknown topic: {topic_name}")
+        if "share" in source and not isinstance(source["share"], bool):
+            raise ConfigError(f"{path}.share must be true or false")
+        pattern = source.get("link_pattern")
+        if pattern is not None:
+            try:
+                re.compile(str(pattern))
+            except re.error as exc:
+                raise ConfigError(f"{path}.link_pattern is invalid: {exc}") from exc
     return watchlist
 
 
@@ -249,4 +305,44 @@ def load_digests(path: str = "config/digests") -> dict:
             logger.warning("Ignoring digest file %s — unexpected top-level type", file.name)
 
     logger.info("Loaded %d digest topic(s) from %s", len(topics), path)
-    return {"topics": topics}
+    sources = load_sources(dir_path.parent)
+    by_name = {str(t.get("name", "")).casefold(): t for t in topics if isinstance(t, dict)}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for name in source.get("topics") or []:
+            topic = by_name.get(str(name).casefold())
+            if topic is None:
+                continue  # validate_digests reports it
+            own = topic.setdefault("sources", [])
+            if isinstance(own, list) and all(
+                not isinstance(s, dict) or s.get("url") != source.get("url") for s in own
+            ):
+                own.append(source)
+    return {"topics": topics, "sources": sources}
+
+
+def load_sources(config_dir: str | Path = "config") -> list:
+    """The central source list: ``sources.yaml`` then ``sources.local.yaml``.
+
+    A source's ``topics`` always receive its stories; with routing, routed topics
+    can receive them too unless the source sets ``share: false``. A source with
+    no ``topics`` feeds routing only.
+    """
+    sources: list = []
+    for name in ("sources.yaml", "sources.local.yaml"):
+        file = Path(config_dir) / name
+        if not file.is_file():
+            continue
+        with open(file, encoding="utf-8") as fh:
+            raw = _expand_env(yaml.safe_load(fh))
+        if raw is None:
+            continue
+        if isinstance(raw, dict):
+            raw = raw.get("sources")
+        if not isinstance(raw, list):
+            raise ConfigError(f"{name} must be a list of sources (or a `sources:` list)")
+        sources.extend(raw)
+    if sources:
+        logger.info("Loaded %d source(s) from the central source list", len(sources))
+    return sources

@@ -92,6 +92,7 @@ class GeminiLLM(BaseLLM):
         min_interval: float = 6.0,
         thinking_budget: int | None = None,
         http_client: httpx.AsyncClient | None = None,
+        embedding_model: str = "gemini-embedding-001",
     ) -> None:
         self.api_key = api_key
         self.model = model.removeprefix("models/")
@@ -104,6 +105,11 @@ class GeminiLLM(BaseLLM):
         # under the free tier's requests-per-minute cap instead of tripping 429s.
         self._lock = asyncio.Lock()
         self._last_call = 0.0
+        # Embedding models have their own quota, so their calls don't queue
+        # behind (or count against the spacing of) generateContent calls.
+        self.embedding_model = embedding_model.removeprefix("models/")
+        self._embed_lock = asyncio.Lock()
+        self._last_embed = 0.0
         logger.info("Gemini LLM: model=%s min_interval=%.1fs", self.model, self.min_interval)
 
     def _payload(self, system: str, user: str, max_tokens: int, json_mode: bool, json_schema):
@@ -130,12 +136,17 @@ class GeminiLLM(BaseLLM):
         self._last_call = time.monotonic()
 
     async def _post(
-        self, client: httpx.AsyncClient, payload: dict, timeout: float | None = None
+        self,
+        client: httpx.AsyncClient,
+        payload: dict,
+        timeout: float | None = None,
+        url: str | None = None,
+        wait=None,
     ) -> dict:
-        url = f"{API_BASE}/models/{self.model}:generateContent"
+        url = url or f"{API_BASE}/models/{self.model}:generateContent"
         headers = {"x-goog-api-key": self.api_key}
         for attempt in range(_MAX_RETRIES + 1):
-            await self._wait_turn()
+            await (wait or self._wait_turn)()
             resp = await client.post(
                 url, json=payload, headers=headers, timeout=timeout or self.timeout
             )
@@ -194,6 +205,62 @@ class GeminiLLM(BaseLLM):
         if not text and reason not in (None, "STOP"):
             raise RuntimeError(f"Gemini returned no text (finishReason={reason})")
         return text
+
+    async def _wait_embed_turn(self) -> None:
+        wait = self._last_embed + 1.0 - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_embed = time.monotonic()
+
+    async def embed(self, texts: list[str], dimensions: int = 256) -> list[list[float]]:
+        """One embedding per text, in order, from a single batchEmbedContents call.
+
+        Up to 100 texts per call (the API's batch limit). Vectors are returned
+        as the API gives them; callers normalise before comparing.
+        """
+        if not texts:
+            return []
+        if len(texts) > 100:
+            raise ValueError("embed() takes at most 100 texts per call")
+        model = f"models/{self.embedding_model}"
+        payload = {
+            "requests": [
+                {
+                    "model": model,
+                    "content": {"parts": [{"text": text[:2000]}]},
+                    "taskType": "SEMANTIC_SIMILARITY",
+                    "outputDimensionality": int(dimensions),
+                }
+                for text in texts
+            ]
+        }
+        url = f"{API_BASE}/{model}:batchEmbedContents"
+        async with self._embed_lock:
+            try:
+                if self._client is not None:
+                    data = await self._post(
+                        self._client, payload, url=url, wait=self._wait_embed_turn
+                    )
+                else:
+                    async with httpx.AsyncClient() as client:
+                        data = await self._post(
+                            client, payload, url=url, wait=self._wait_embed_turn
+                        )
+            except httpx.TimeoutException:
+                raise RuntimeError(f"Gemini embedding request timed out after {self.timeout}s")
+            except httpx.TransportError as exc:
+                raise RuntimeError(f"Cannot reach the Gemini API: {exc}")
+        vectors: list[list[float]] = []
+        for entry in data.get("embeddings") or []:
+            values = entry.get("values") if isinstance(entry, dict) else None
+            if not isinstance(values, list) or not values:
+                raise ValueError("Gemini returned an unexpected embedding response")
+            if not all(isinstance(x, (int, float)) for x in values):
+                raise ValueError("Gemini returned an unexpected embedding response")
+            vectors.append([float(x) for x in values])
+        if len(vectors) != len(texts):
+            raise ValueError("Gemini returned an unexpected embedding response")
+        return vectors
 
     # ------------------------------------------------------------------ #
     # Audio transcription (podcast episodes) via the Files API            #

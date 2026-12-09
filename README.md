@@ -13,6 +13,7 @@ The news pipeline reuses the same processor to enrich CVEs mentioned in shortlis
 ```text
 Collect feeds every 15 minutes, including overnight
   → persist individual articles and content revisions in SQLite
+  → route stories from any source to other topics they match (keywords, then batched Gemini)
   → drop articles already queued/delivered to each destination
   → score against interests, products, geography and exclusions
   → ask Gemini about borderline relevance only (one batched call)
@@ -54,7 +55,7 @@ digest:
     exclude: ["sponsored"]
 ```
 
-A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its sources.
+A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its own sources (routed stories still have to be picked by routing).
 
 YAML keywords seed the persistent keyword store once; later edits use commands:
 
@@ -74,6 +75,37 @@ YAML keywords seed the persistent keyword store once; later edits use commands:
 !osint asn AS13335
 !version                        version, commit and uptime of the running bot
 ```
+
+### Sources and routing
+
+Every site is listed once in [config/sources.yaml](config/sources.yaml) (private ones in `config/sources.local.yaml`). A source's `topics` always get its stories; a topic file's own `sources:` list still works too.
+
+```yaml
+  - name: "BleepingComputer"
+    url: "https://www.bleepingcomputer.com/feed/"
+    topics: ["Cybersecurity News"]
+  - name: "BoM Queensland Warnings"
+    url: "http://www.bom.gov.au/fwo/IDZ00056.warnings_qld.xml"
+    topics: ["SEQ Weather Alerts"]
+    share: false          # never routed to other topics
+```
+
+A topic with a `description` is **routed**: it also gets matching stories from every other source. After each collection, stories from the last `max_age_hours` (24) are offered to each routed topic:
+
+1. **Keywords:** a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost.
+2. **Embeddings:** every `interval_minutes` (60), the rest are compared by meaning with each topic's description (`gemini_embedding_model`, up to 100 stories per call, on the embedding model's own quota). Similarity at or above `similarity_route` (0.80) routes; below `similarity_skip` (0.65) rules a topic out.
+3. **Gemini:** only the uncertain middle goes to the chat model, `ai_batch_size` (40) headlines per call, within `max_ai_calls_per_day` (24, rolling). It can only pick from the routed topics' names; it never sets a channel.
+
+A story is routed to at most `max_topics_per_story` (1) extra topics, and once posted in a channel it isn't posted there again. Topics without a description (Ham Radio, Solar, Government Advisories, SEQ Weather) only see their own sources. Whole-page sources and warnings set `share: false`.
+
+Both model stages start in `shadow` mode (`digest.routing.embeddings` and `digest.routing.ai`): they decide and record, but only log, side by side:
+
+```text
+Routing (shadow) 'Home router flaw lets attackers in': AI → Vulnerability Alerts; embeddings → none (best 0.74); unsure: Vulnerability Alerts
+Routing embeddings: 212 stories, best similarity p50 0.58, p90 0.71, max 0.86
+```
+
+Watch those for a few days (`docker compose logs | grep Routing`), adjust the two thresholds to the similarity spread you see, then set `embeddings: on` and `ai: on` (in `config/config.local.yaml`). `off` disables a stage; `routing: false` turns routing off.
 
 ### Urgent stories
 
