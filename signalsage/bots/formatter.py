@@ -604,16 +604,10 @@ def _combined_digest_slack(topic_name: str, summary: str, meta: dict) -> list[di
             "type": "header",
             "text": {"type": "plain_text", "text": f"{icon}  {topic_name}"[:150], "emoji": True},
         },
-        {
-            "type": "context",
-            "elements": [
-                {
-                    "type": "mrkdwn",
-                    "text": stories,
-                }
-            ],
-        },
     ]
+    # A one-story post (post_mode: individual) needs no story count.
+    if not meta.get("single") or more:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": stories}]})
     for index, item in enumerate(items):
         title = _escape_mrkdwn(str(item.get("headline", ""))[:160])
         url = canonical_url(str(item.get("url", "")))

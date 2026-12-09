@@ -76,6 +76,7 @@ def validate_config(config: dict) -> dict:
         ):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}")
+        _post_mode(digest.get("post_mode"), "digest.post_mode")
         urgent = digest.get("urgent")
         if urgent:
             if not isinstance(urgent, dict):
@@ -87,6 +88,14 @@ def validate_config(config: dict) -> dict:
             if not isinstance(urgent.get("alert_keywords") or [], list):
                 raise ConfigError("digest.urgent.alert_keywords must be a list")
     return config
+
+
+POST_MODES = ("combined", "individual")
+
+
+def _post_mode(value: Any, path: str) -> None:
+    if value is not None and str(value).strip().lower() not in POST_MODES:
+        raise ConfigError(f"{path} must be one of: {', '.join(POST_MODES)}")
 
 
 def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
@@ -120,6 +129,7 @@ def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
                     raise ConfigError(
                         f"{path}.sources[{source_index}].link_pattern is invalid: {exc}"
                     ) from exc
+        _post_mode(topic.get("post_mode"), f"{path}.post_mode")
         schedule = topic.get("schedule")
         if schedule and not topic.get("watch_mode"):
             try:

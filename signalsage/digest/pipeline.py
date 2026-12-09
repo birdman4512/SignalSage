@@ -498,6 +498,7 @@ class DigestPipeline:
                 ):
                     continue
                 headlines.append(article)
+            individual = self.post_mode(topic) == "individual"
             for destination, notify, channel in destinations:
                 articles = [
                     a for a in selected if not self.store.reserved(reservations[destination], a)
@@ -507,44 +508,22 @@ class DigestPipeline:
                 extras = [
                     a for a in headlines if not self.store.reserved(reservations[destination], a)
                 ]
-                cards = [a["card"] for a in articles]
-                body = {
-                    "channel": channel,
-                    "summary": json.dumps(
-                        {
-                            "overview": f"{len(cards)} stories selected for your interests.",
-                            "items": cards,
-                            "more": [
-                                {"headline": clean_title(a["title"])[:160], "url": a["link"]}
-                                for a in extras
-                            ],
-                        }
-                    ),
-                    "meta": {
-                        "top_stories_count": len(cards),
-                        "compact": True,
-                        # Every story in ONE message, numbered in this order.
-                        "combined": True,
-                        "bare": urgent,
-                        "urgent_route": urgent_route,
-                        "preserve_order": True,
-                        "articles": [a["id"] for a in articles],
-                        "seed_votes": bool(self.settings.get("seed_vote_reactions", True)),
-                        "images": list(
-                            dict.fromkeys(
-                                a["source_image_url"] for a in articles if a.get("source_image_url")
-                            )
-                        ),
-                    },
-                }
-                owner = getattr(notify, "__self__", None)
-                if owner is not None and hasattr(owner, "digest_payloads"):
-                    body["payloads"] = owner.digest_payloads(
-                        topic["name"], body["summary"], body["meta"]
+                # "combined": every story in one message. "individual": one message
+                # per story, with the headline-only extras on the last one.
+                groups = [[a] for a in articles] if individual else [articles]
+                for number, group in enumerate(groups, 1):
+                    group_extras = extras if number == len(groups) else []
+                    body = self._digest_body(
+                        channel, group, group_extras, urgent, urgent_route, single=individual
                     )
-                await self.store.acall(
-                    "enqueue", destination, topic["name"], body, articles + extras
-                )
+                    owner = getattr(notify, "__self__", None)
+                    if owner is not None and hasattr(owner, "digest_payloads"):
+                        body["payloads"] = owner.digest_payloads(
+                            topic["name"], body["summary"], body["meta"]
+                        )
+                    await self.store.acall(
+                        "enqueue", destination, topic["name"], body, group + group_extras
+                    )
                 metrics["queued"] += len(articles)
                 metrics["headlines"] = len(extras)
             metrics["seconds"] = round(time.time() - started, 3)
@@ -555,6 +534,53 @@ class DigestPipeline:
                 await self.store.acall("record_run", topic["name"], started, metrics)
                 logger.info("Digest run %s: %s", topic["name"], metrics)
         await self.flush(allowed=delivery_allowed)
+
+    def post_mode(self, topic: dict) -> str:
+        """``combined`` (all stories in one post) or ``individual`` (one post each)."""
+        mode = topic.get("post_mode", self.settings.get("post_mode", "combined"))
+        return "individual" if str(mode).strip().lower() == "individual" else "combined"
+
+    def _digest_body(
+        self,
+        channel,
+        articles: list[dict],
+        extras: list[dict],
+        urgent: bool,
+        urgent_route: bool,
+        single: bool = False,
+    ) -> dict:
+        """One outbox message: *articles* numbered in order, *extras* as headline links."""
+        cards = [a["card"] for a in articles]
+        return {
+            "channel": channel,
+            "summary": json.dumps(
+                {
+                    "overview": f"{len(cards)} stories selected for your interests.",
+                    "items": cards,
+                    "more": [
+                        {"headline": clean_title(a["title"])[:160], "url": a["link"]}
+                        for a in extras
+                    ],
+                }
+            ),
+            "meta": {
+                "top_stories_count": len(cards),
+                "compact": True,
+                # The message's stories, numbered in this order for rating reactions.
+                "combined": True,
+                "single": single,
+                "bare": urgent,
+                "urgent_route": urgent_route,
+                "preserve_order": True,
+                "articles": [a["id"] for a in articles],
+                "seed_votes": bool(self.settings.get("seed_vote_reactions", True)),
+                "images": list(
+                    dict.fromkeys(
+                        a["source_image_url"] for a in articles if a.get("source_image_url")
+                    )
+                ),
+            },
+        }
 
     def _record_message(self, platform: str, message: str, meta: dict, index: int) -> None:
         articles = meta.get("articles") or []

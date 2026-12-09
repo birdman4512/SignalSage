@@ -326,3 +326,14 @@ def test_format_digest_slack_images_skips_non_http():
     meta = {"sources_ok": 1, "sources_total": 1, "images": ["not-a-url"]}
     payloads = format_digest_slack_message("Solar", _structured_summary(), meta=meta)
     assert not any(b.get("type") == "image" for b in _all_slack_blocks(payloads))
+
+
+def test_single_story_post_omits_story_count():
+    summary = json.dumps(
+        {"items": [{"headline": "One", "url": "https://a.test/1", "summary": "S"}], "more": []}
+    )
+    meta = {"combined": True, "single": True}
+    blocks = format_digest_slack_message("Topic", summary, meta=meta)[0]["blocks"]
+    assert not any("1 story" in json.dumps(b) for b in blocks)
+    blocks = format_digest_slack_message("Topic", summary, meta={"combined": True})[0]["blocks"]
+    assert any("1 story" in json.dumps(b) for b in blocks)

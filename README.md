@@ -22,7 +22,7 @@ Collect feeds every 15 minutes, including overnight
   → persist exact outgoing messages, deliver on schedule, retry failures
 ```
 
-Each run posts **one message** per topic: numbered stories with a headline link, source and a short summary, then an *Also* list of the next `headline_count` (default 5) confident matches as headline-only links (no model cost). React with a story's number (1️⃣–🔟) to rate it useful; that adjusts source rankings. Slack needs the `reactions:read`/`reactions:write` scopes and `reaction_added`/`reaction_removed` events; Discord needs Add Reactions. `SEED_VOTE_REACTIONS=false` stops the bot pre-adding the number reactions.
+Each run posts **one message** per topic: numbered stories with a headline link, source and a short summary, then an *Also* list of the next `headline_count` (default 5) confident matches as headline-only links (no model cost). Set `post_mode: individual` (globally under `digest`, or per topic) to post each story as its own message instead, with the *Also* list on the last one; the default is `combined`. React with a story's number (1️⃣–🔟) to rate it useful; that adjusts source rankings. Slack needs the `reactions:read`/`reactions:write` scopes and `reaction_added`/`reaction_removed` events; Discord needs Add Reactions. `SEED_VOTE_REACTIONS=false` stops the bot pre-adding the number reactions.
 
 Every summary must quote its own article verbatim as evidence, or it is replaced by a quoted excerpt. If the free daily quota runs out, stories post as quoted excerpts rather than being held back.
 
@@ -49,7 +49,7 @@ digest:
     minimum_score: 2.5
     topics: {ransomware: 3, "amateur radio": 3, "space weather": 3}
     products: ["Linux"]          # products you use (weight 4)
-    geography: ["Brisbane"]      # optional (weight 2)
+    geography: ["Springfield"]   # optional (weight 2)
     sources: {"abc.net.au": 0.5}
     exclude: ["sponsored"]
 ```

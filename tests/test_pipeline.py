@@ -332,6 +332,32 @@ async def test_one_combined_post_with_headline_only_extras(tmp_path):
     assert len(dest.messages) == 1
 
 
+@pytest.mark.parametrize("where", ["topic", "global"])
+async def test_individual_post_mode_sends_one_post_per_story(tmp_path, where):
+    pipeline, dest = make_pipeline(tmp_path)
+    topic = TOPIC
+    if where == "topic":
+        topic = {**TOPIC, "post_mode": "individual"}
+    else:
+        pipeline.settings["post_mode"] = "individual"
+    for i in range(5):
+        ingest(
+            pipeline,
+            {**ARTICLE, "title": f"CVE-2026-{1000 + i} patch", "link": f"https://source.test/{i}"},
+        )
+    await pipeline.publish(topic, 2)
+    assert len(dest.messages) == 2  # one post per story
+    for _, summary, _, meta in dest.messages:
+        assert meta["single"] and len(meta["articles"]) == 1
+        assert len(summary["items"]) == 1
+    # Headline-only extras ride on the last post only.
+    assert dest.messages[0][1]["more"] == []
+    assert len(dest.messages[1][1]["more"]) == 3
+    assert len({m[3]["articles"][0] for m in dest.messages}) == 2
+    await pipeline.publish(topic, 2)
+    assert len(dest.messages) == 2  # everything shown counts as delivered
+
+
 async def test_stored_titles_with_markup_are_cleaned_in_the_post(tmp_path):
     pipeline, dest = make_pipeline(tmp_path)
     ingest(pipeline, {**ARTICLE, "title": 'CVE-2026-1000 <span class="x">patch</span>'})
