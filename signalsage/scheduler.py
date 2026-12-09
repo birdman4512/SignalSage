@@ -200,12 +200,14 @@ class DigestScheduler:
                 await self.pipeline.collect(self._shared_topic)
             except Exception:
                 logger.exception("Collection failed for unpinned sources; checkpoint retained")
-        try:
-            await self.pipeline.route(self._topics)
-        except Exception:
-            logger.exception("Routing failed; stories stay with their own topics")
+        if self.summarizer is not None:
+            try:
+                await self.pipeline.route(self._topics)
+            except Exception:
+                logger.exception("Routing failed; stories stay with their own topics")
         await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
-        await self._urgent_pass()
+        if self.summarizer is not None:
+            await self._urgent_pass()
 
     async def _urgent_pass(self):
         """Post any topic's urgent stories to ``digest.urgent.channel`` straight away.
@@ -264,6 +266,13 @@ class DigestScheduler:
             await self._run_watch_topic(topic, scheduled=True)
 
     async def _run_topic(self, topic, progress=None, override_channel=None, scheduled=False):
+        if self.summarizer is None:
+            logger.info("Skipping digest publish for %s — no LLM configured", topic["name"])
+            if progress:
+                await progress(
+                    "Digest summaries unavailable (no LLM configured); feed collection is still running."
+                )
+            return
         if progress:
             await progress(f"Fetching articles for {topic['name']}...")
         try:
@@ -286,6 +295,13 @@ class DigestScheduler:
 
     async def _run_watch_topic(self, topic, progress=None, override_channel=None, scheduled=False):
         added = await self.pipeline.collect_if_idle(topic)
+        if self.summarizer is None:
+            logger.info("Skipping watch publish for %s — no LLM configured", topic["name"])
+            if progress:
+                await progress(
+                    "Watch alerts unavailable (no LLM configured); feed collection is still running."
+                )
+            return bool(added)
         await self.pipeline.publish(
             topic,
             self._top_n(topic),

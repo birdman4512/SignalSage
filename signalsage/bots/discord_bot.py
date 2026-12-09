@@ -1,6 +1,8 @@
 """Discord bot using discord.py v2 with message_content intent."""
 
+import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -62,33 +64,74 @@ def _combined_embed(topic_name: str, summary: str, meta: dict) -> discord.Embed:
     from signalsage.digest.ranking import canonical_url
 
     items, more = combined_digest_parts(summary)
-    icon = "🚨" if meta.get("bare") else _topic_icon(topic_name)
-    parts = []
-    for index, item in enumerate(items[:20]):
-        url = canonical_url(str(item.get("url", "")))
-        title = str(item.get("headline", ""))[:160]
-        number = NUMBER_EMOJI[index] if index < len(NUMBER_EMOJI) else f"{index + 1}."
-        heading = f"[{title}]({url})" if url else title
-        source = _source_label(url)
-        parts.append(
-            f"{number} **{heading}**"
-            + (f" · {source}" if source else "")
-            + f"\n{str(item.get('summary', ''))[:400]}"
-        )
+    icon = str(meta.get("icon") or "") or ("🚨" if meta.get("bare") else _topic_icon(topic_name))
+    single = bool(meta.get("single"))
+    capped_items = items[:20]
+
+    def _build_parts(summary_cap: int) -> list[str]:
+        built: list[str] = []
+        for index, item in enumerate(capped_items):
+            url = canonical_url(str(item.get("url", "")))
+            discussion = canonical_url(str(item.get("discussion_url", "")))
+            title = str(item.get("headline", ""))[:160]
+            number = (
+                ""
+                if single
+                else (f"{NUMBER_EMOJI[index]} " if index < len(NUMBER_EMOJI) else f"{index + 1}. ")
+            )
+            heading = f"[{title}]({url})" if url else title
+            source = _source_label(url)
+            others = [str(s) for s in (item.get("other_sources") or []) if s]
+            header = f"{number}**{heading}**" + (f" · {source}" if source else "")
+            if others:
+                header += f" · +{len(others)} more"
+            if discussion and discussion != url:
+                header += f" · [comments]({discussion})"
+            body = str(item.get("summary", ""))[:summary_cap]
+            built.append(f"{header}\n{body}" if body else header)
+        return built
+
+    parts = _build_parts(400)
+    if len("\n\n".join(parts)) > 4096 and capped_items:
+        # Shrink summary allowance proportionally first so every story keeps intact links.
+        for cap in (220, 120, 60, 0):
+            parts = _build_parts(cap)
+            if len("\n\n".join(parts)) <= 4096:
+                break
+    # If still over 4096 (e.g. 20 very long headlines), drop trailing whole stories cleanly.
+    description_parts: list[str] = []
+    used_len = 0
+    for part in parts:
+        sep = 2 if description_parts else 0
+        if used_len + sep + len(part) > 4096:
+            break
+        description_parts.append(part)
+        used_len += sep + len(part)
+
     embed = discord.Embed(
         title=f"{icon}  {topic_name}"[:256],
-        description="\n\n".join(parts)[:4096],
+        description="\n\n".join(description_parts),
         color=_DIGEST_COLOUR,
     )
-    lines = []
+    lines: list[str] = []
+    lines_len = 0
     for item in more[:15]:
         url = canonical_url(str(item.get("url", "")))
         title = str(item.get("headline", ""))[:120]
-        if title:
-            lines.append(f"• [{title}]({url})" if url else f"• {title}")
+        if not title:
+            continue
+        line = f"• [{title}]({url})" if url else f"• {title}"
+        sep = 1 if lines else 0
+        if lines_len + sep + len(line) > 1024:
+            break
+        lines.append(line)
+        lines_len += sep + len(line)
     if lines:
-        embed.add_field(name="Also", value="\n".join(lines)[:1024], inline=False)
-    if hint := vote_hint(len(items), NUMBER_EMOJI):
+        embed.add_field(name="Also", value="\n".join(lines), inline=False)
+    shown_count = len(description_parts)
+    if single and shown_count:
+        embed.set_footer(text="React 👍 / 👎 to rate this story")
+    elif hint := vote_hint(shown_count, NUMBER_EMOJI):
         embed.set_footer(text=hint)
     for image_url in meta.get("images", [])[:1]:
         if safe_image := canonical_url(str(image_url)):
@@ -311,6 +354,7 @@ class DiscordBot(discord.Client):
         # "@everyone" smuggled into either must render inert.
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.cfg = config["platforms"]["discord"]
+        self.intel_cfg = config.get("intel") or {}
         self.ioc_processor = ioc_processor
         self.summarizer = summarizer  # optional DigestSummarizer for IOC assessment
         self.auth = auth or CommandAuth()
@@ -372,7 +416,47 @@ class DiscordBot(discord.Client):
                 await message.channel.send(version_text())
             return  # don't also process commands as IOCs
 
+        # --- Reply follow-up Q&A on tracked digest posts ---
+        if (
+            message.reference
+            and message.reference.message_id
+            and self.scheduler is not None
+            and self.summarizer is not None
+            and hasattr(self.summarizer, "answer_followup")
+        ):
+            mentioned = self.user is not None and self.user in message.mentions
+            is_dm = isinstance(message.channel, discord.DMChannel)
+            replied_to_bot = (
+                getattr(message.reference, "resolved", None) is not None
+                and self.user is not None
+                and getattr(message.reference.resolved, "author", None) == self.user
+            )
+            if mentioned or is_dm or replied_to_bot:
+                user_id = message.author.id
+                if self.auth.authorized_discord(user_id):
+                    question = re.sub(r"<@!?\d+>", "", content).strip()
+                    if question:
+                        articles = await asyncio.to_thread(
+                            self.scheduler.store.message_articles_for_post,
+                            self.platform_name,
+                            str(message.reference.message_id),
+                        )
+                        if articles:
+                            try:
+                                answer = await self.summarizer.answer_followup(question, articles)
+                            except Exception as exc:
+                                logger.warning("Discord follow-up failed: %s", exc)
+                                answer = f"⚠️ Could not answer follow-up: {exc}"
+                            await message.reply(answer[:2000])
+                            return
+
         # --- IOC enrichment ---
+        intel_cfg = getattr(self, "intel_cfg", None) or {}
+        if not intel_cfg.get("auto_enrich", True):
+            return
+        ioc_channels = self.cfg.get("ioc_channels") or []
+        if ioc_channels and message.channel.id not in ioc_channels:
+            return
         logger.info(
             "Discord message in channel %s from %s: %r",
             message.channel.id,
@@ -409,10 +493,9 @@ class DiscordBot(discord.Client):
         logger.exception("Discord error in %s", event_method)
 
     def digest_destination(self, channel=None):
+        raw = channel.get("discord") if isinstance(channel, dict) else channel
         try:
-            value = (
-                int(channel) if channel is not None else int(self.cfg.get("digest_channel") or 0)
-            )
+            value = int(raw) if raw is not None else int(self.cfg.get("digest_channel") or 0)
         except (TypeError, ValueError):
             value = int(self.cfg.get("digest_channel") or 0)
         if value <= 0:
@@ -443,12 +526,17 @@ class DiscordBot(discord.Client):
                 continue
             sent = await ch.send(embed=embed)
             articles = meta.get("articles") or []
-            if meta.get("combined"):
+            if meta.get("single"):
+                if index == 0 and articles:
+                    await self._seed_votes(sent, meta, index)
+            elif meta.get("combined"):
                 if index == 0:
                     await self._seed_votes(sent, meta, index, NUMBER_EMOJI[: len(articles)])
             elif index < len(articles):
                 await self._seed_votes(sent, meta, index)
-            if meta.get("_ack"):
+            if meta.get("_ack_async"):
+                await meta["_ack_async"](index + 1)
+            elif meta.get("_ack"):
                 meta["_ack"](index + 1)
 
     async def _seed_votes(
@@ -468,7 +556,9 @@ class DiscordBot(discord.Client):
         Best effort: the message is already posted, so a failure here must not
         fail the delivery (which would re-post it).
         """
-        if meta.get("_sent"):
+        if meta.get("_sent_async"):
+            await meta["_sent_async"](index, str(message.id))
+        elif meta.get("_sent"):
             meta["_sent"](index, str(message.id))
         if not meta.get("seed_votes", True):
             return
@@ -498,7 +588,8 @@ class DiscordBot(discord.Client):
             or not self.auth.authorized_discord(payload.user_id)
         ):
             return
-        if self.scheduler.store.react_feedback(
+        if await asyncio.to_thread(
+            self.scheduler.store.react_feedback,
             self.platform_name,
             str(payload.message_id),
             str(payload.user_id),

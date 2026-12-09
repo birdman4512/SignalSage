@@ -1,5 +1,6 @@
 """Slack bot using Socket Mode (no public URL required)."""
 
+import asyncio
 import logging
 import re
 import uuid
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from signalsage.scheduler import DigestScheduler
 
+from cachetools import TTLCache
 from slack_bolt.adapter.socket_mode.aiohttp import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
@@ -45,14 +47,68 @@ class SlackBot:
         auth: CommandAuth | None = None,
     ) -> None:
         self.cfg = config["platforms"]["slack"]
+        self.intel_cfg = config.get("intel") or {}
         self.ioc_processor = ioc_processor
         self.summarizer = summarizer  # optional DigestSummarizer for IOC assessment
         self.auth = auth or CommandAuth()
         # Socket Mode has no inbound HTTP requests to verify, so no signing secret.
         self.app = AsyncApp(token=self.cfg["bot_token"], request_verification_enabled=False)
         self._bot_user_id: str | None = None
+        self._channel_names: TTLCache = TTLCache(maxsize=256, ttl=3600)
         self.scheduler: DigestScheduler | None = None  # set by main.py
         self._register()
+
+    async def _resolve_channel_name(self, client, channel: str) -> str | None:
+        cache = getattr(self, "_channel_names", None)
+        if cache is not None and channel in cache:
+            return cache[channel]
+        info = await client.conversations_info(channel=channel)
+        ch_name = f"#{info['channel']['name']}"
+        if cache is not None:
+            cache[channel] = ch_name
+        return ch_name
+
+    async def _maybe_answer_thread(self, event: dict, say) -> bool:
+        """If *event* is a reply in a tracked digest thread, answer from cached story text."""
+        thread_ts = event.get("thread_ts")
+        channel = event.get("channel") or ""
+        if (
+            not thread_ts
+            or thread_ts == event.get("ts")
+            or self.scheduler is None
+            or self.summarizer is None
+            or not hasattr(self.summarizer, "answer_followup")
+        ):
+            return False
+        user_id = event.get("user", "") or ""
+        if not self.auth.authorized_slack(user_id):
+            return False
+        question = re.sub(r"<@[^>]+>", "", event.get("text", "")).strip()
+        if not question:
+            return False
+        articles = await asyncio.to_thread(
+            self.scheduler.store.message_articles_for_post,
+            self.platform_name,
+            f"{channel}:{thread_ts}",
+        )
+        if not articles:
+            return False
+        try:
+            answer = await self.summarizer.answer_followup(question, articles)
+        except Exception as exc:
+            logger.warning("Thread follow-up failed: %s", exc)
+            answer = f"⚠️ Could not answer follow-up: {exc}"
+        await say(text=answer, thread_ts=thread_ts)
+        return True
+
+    def _ioc_allowed_in_channel(self, channel: str, ch_name: str | None) -> bool:
+        intel_cfg = getattr(self, "intel_cfg", None) or {}
+        if not intel_cfg.get("auto_enrich", True):
+            return False
+        ioc_channels = self.cfg.get("ioc_channels") or []
+        if not ioc_channels or channel.startswith("D"):
+            return True
+        return channel in ioc_channels or (ch_name is not None and ch_name in ioc_channels)
 
     def _register(self) -> None:
         """Register Slack event handlers."""
@@ -66,11 +122,11 @@ class SlackBot:
             channel = event.get("channel", "")
             is_dm = channel.startswith("D")
             monitor = self.cfg.get("monitor_channels") or []
+            ch_name: str | None = None
 
             if monitor and not is_dm:
                 try:
-                    info = await client.conversations_info(channel=channel)
-                    ch_name = f"#{info['channel']['name']}"
+                    ch_name = await self._resolve_channel_name(client, channel)
                     if channel not in monitor and ch_name not in monitor:
                         return
                 except Exception as exc:
@@ -120,7 +176,18 @@ class SlackBot:
                     await say(text=version_text())
                 return  # don't also process commands as IOCs
 
+            if is_dm and await self._maybe_answer_thread(event, say):
+                return
+
             # --- IOC enrichment ---
+            if not self._ioc_allowed_in_channel(channel, ch_name):
+                if (self.cfg.get("ioc_channels") or []) and ch_name is None and not is_dm:
+                    try:
+                        ch_name = await self._resolve_channel_name(client, channel)
+                    except Exception:
+                        ch_name = None
+                if not self._ioc_allowed_in_channel(channel, ch_name):
+                    return
             logger.info("Message received in channel %s: %r", channel, text[:80])
             results = await self.ioc_processor.process(text)
             for ioc, intel in results:
@@ -193,6 +260,8 @@ class SlackBot:
                 if cmd_name == "version":
                     await say(text=version_text())
                     return
+            if await self._maybe_answer_thread(event, say):
+                return
             await say(text=HELP_TEXT)
 
         async def on_reaction(event: dict, context, removed: bool) -> None:
@@ -211,8 +280,14 @@ class SlackBot:
             ):
                 return
             message = f"{item.get('channel')}:{item.get('ts')}"
-            if self.scheduler.store.react_feedback(
-                self.platform_name, message, user, useful, removed=removed, position=position
+            if await asyncio.to_thread(
+                self.scheduler.store.react_feedback,
+                self.platform_name,
+                message,
+                user,
+                useful,
+                removed=removed,
+                position=position,
             ):
                 logger.info("Slack feedback from %s on %s: %s", user, message, useful)
 
@@ -234,7 +309,10 @@ class SlackBot:
             logger.error("Slack bolt error: %s", error)
 
     def digest_destination(self, channel=None):
-        ch = channel or self.cfg.get("digest_channel")
+        if isinstance(channel, dict):
+            ch = channel.get("slack") or self.cfg.get("digest_channel")
+        else:
+            ch = channel or self.cfg.get("digest_channel")
         if not ch or str(ch).isdigit():
             ch = self.cfg.get("digest_channel")
         if not ch:
@@ -267,13 +345,18 @@ class SlackBot:
                 )
             response = await self.app.client.chat_postMessage(channel=ch, **payload)
             articles = meta.get("articles") or []
-            if meta.get("combined"):
+            if meta.get("single"):
+                if index == 0 and articles:
+                    await self._seed_votes(response, meta, index)
+            elif meta.get("combined"):
                 if index == 0:
                     names = NUMBER_SHORTCODES[: len(articles)]
                     await self._seed_votes(response, meta, index, names)
             elif index < len(articles):
                 await self._seed_votes(response, meta, index)
-            if meta.get("_ack"):
+            if meta.get("_ack_async"):
+                await meta["_ack_async"](index + 1)
+            elif meta.get("_ack"):
                 meta["_ack"](index + 1)
 
     async def _seed_votes(
@@ -292,7 +375,9 @@ class SlackBot:
         channel, ts = response.get("channel"), response.get("ts")
         if not channel or not ts:
             return
-        if meta.get("_sent"):
+        if meta.get("_sent_async"):
+            await meta["_sent_async"](index, f"{channel}:{ts}")
+        elif meta.get("_sent"):
             meta["_sent"](index, f"{channel}:{ts}")
         if not meta.get("seed_votes", True):
             return

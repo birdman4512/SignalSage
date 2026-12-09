@@ -4,6 +4,7 @@ platforms:
     bot_token: ${SLACK_BOT_TOKEN}
     app_token: ${SLACK_APP_TOKEN}
     monitor_channels: []   # empty = all channels bot is in
+    ioc_channels: []       # empty = all monitored channels; set to restrict auto IOC scans
     digest_channel: "${SLACK_DIGEST_CHANNEL:-ioc-check}"
     # Slack user IDs (e.g. "U01234ABCD") allowed to run !digest / !osint commands.
     # Empty = anyone in a monitored channel may run commands. IOC enrichment is
@@ -13,6 +14,7 @@ platforms:
     enabled: ${DISCORD_ENABLED:-false}
     bot_token: ${DISCORD_BOT_TOKEN}
     monitor_channels: []   # empty = all channels bot can read
+    ioc_channels: []       # empty = all monitored channels; set to restrict auto IOC scans
     digest_channel: "${DISCORD_DIGEST_CHANNEL:-}"   # channel ID (integer)
     # Discord user IDs (integer) allowed to run !digest / !osint commands.
     # Empty = anyone in a monitored channel may run commands.
@@ -24,6 +26,7 @@ auth:
   command_cooldown_seconds: 30
 
 intel:
+  auto_enrich: true                # false disables automatic IOC scanning in chat (!osint and CVE enrichment stay on)
   max_iocs_per_message: 5
   cache_ttl: 3600
   timeout: 10
@@ -100,6 +103,7 @@ digest:
   fetch_article_text: true
   enrich_cves: true                # reuse existing IOC providers for article CVEs
   top_stories_count: 5
+  max_per_source: 2                # soft diversity cap per source per digest run (0 = unlimited)
   post_mode: combined              # combined = all stories in one post; individual = one post per story
   headline_count: 5                # extra headline-only links per post (no LLM cost); topics can override
   seed_vote_reactions: ${SEED_VOTE_REACTIONS:-true}  # bot pre-adds 👍/👎 to each story; false = users add their own
@@ -189,6 +193,7 @@ digest:
   # use free-tier prompts to improve its products.
   gemini_api_key: "${GEMINI_API_KEY:-}"
   gemini_model: "${GEMINI_MODEL:-gemini-flash-lite-latest}"
+  gemini_fallback_models: []       # optional fallback models tried when primary hits daily quota
   gemini_embedding_model: "${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}"  # routing; own quota
   gemini_min_interval: 6            # seconds between calls (6s ≈ 10 requests/min)
   gemini_thinking_budget: null      # omit (gemini-3.x rejects it); 0 disables thinking on gemini-2.5

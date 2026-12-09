@@ -11,6 +11,7 @@ names, so a reply can only choose among them, never a channel.
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 
 from .ranking import contains
 
@@ -148,11 +149,24 @@ def embedding_decision(
 
 
 class CallBudget:
-    """Rolling 24-hour cap on model requests (in memory; resets on restart)."""
+    """Rolling 24-hour cap on model requests (optionally persisted via callbacks)."""
 
-    def __init__(self, per_day: int):
+    def __init__(
+        self,
+        per_day: int,
+        load: Callable[[], list[float]] | None = None,
+        save: Callable[[list[float]], None] | None = None,
+    ):
         self.per_day = max(0, int(per_day))
-        self._calls: deque[float] = deque()
+        self._save = save
+        initial: list[float] = []
+        if load is not None:
+            try:
+                initial = [float(t) for t in (load() or [])]
+            except Exception:
+                initial = []
+        self._calls: deque[float] = deque(sorted(initial))
+        self._trim(time.time())
 
     def _trim(self, now: float) -> None:
         while self._calls and self._calls[0] < now - 86400:
@@ -169,3 +183,9 @@ class CallBudget:
     def spend(self, count: int = 1) -> None:
         now = time.time()
         self._calls.extend([now] * max(1, count))
+        self._trim(now)
+        if self._save is not None:
+            try:
+                self._save(list(self._calls))
+            except Exception:
+                pass

@@ -10,7 +10,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .migrations import migrate
-from .ranking import article_identity, canonical_url, fingerprint, similar_story
+from .ranking import (
+    article_identity,
+    canonical_url,
+    fingerprint,
+    similar_story,
+    source_feedback_key,
+)
 
 
 class ArticleStore:
@@ -48,6 +54,16 @@ class ArticleStore:
             ).fetchone()
             return row[0] if row else None
 
+    def source_validators(self, topic: str, url: str) -> dict[str, str | None]:
+        """Return stored ETag / Last-Modified headers for conditional GET."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT etag, last_modified FROM sources WHERE topic=? AND url=?", (topic, url)
+            ).fetchone()
+            if not row:
+                return {"etag": None, "last_modified": None}
+            return {"etag": row["etag"], "last_modified": row["last_modified"]}
+
     def ingest(
         self,
         topic: str,
@@ -55,21 +71,40 @@ class ArticleStore:
         items: list[dict],
         error: str | None = None,
         bootstrap_cutoff: float | None = None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        not_modified: bool = False,
     ) -> int:
         """Persist items and their collection checkpoint in the SAME transaction."""
         now = time.time()
         added = 0
         with self.connect() as db:
+            if not_modified:
+                db.execute(
+                    """INSERT INTO sources(topic,url,last_attempt,last_success,status,error,etag,last_modified)
+                    VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(topic,url) DO UPDATE SET last_attempt=excluded.last_attempt,
+                    last_success=excluded.last_success,status='ok',error=NULL,
+                    etag=COALESCE(excluded.etag,sources.etag),
+                    last_modified=COALESCE(excluded.last_modified,sources.last_modified)""",
+                    (topic, source["url"], now, now, "ok", None, etag, last_modified),
+                )
+                return 0
             db.execute(
-                """INSERT INTO sources(topic,url,last_attempt,status,error) VALUES(?,?,?,?,?)
+                """INSERT INTO sources(topic,url,last_attempt,status,error,etag,last_modified)
+                VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(topic,url) DO UPDATE SET last_attempt=excluded.last_attempt,
-                status=excluded.status,error=excluded.error""",
+                status=excluded.status,error=excluded.error,
+                etag=COALESCE(excluded.etag,sources.etag),
+                last_modified=COALESCE(excluded.last_modified,sources.last_modified)""",
                 (
                     topic,
                     source["url"],
                     now,
                     "error" if error else "ok" if items else "empty",
                     error,
+                    etag,
+                    last_modified,
                 ),
             )
             if error:
@@ -113,8 +148,8 @@ class ArticleStore:
                 )
                 added += cur.rowcount
             db.execute(
-                "UPDATE sources SET last_success=? WHERE topic=? AND url=?",
-                (now, topic, source["url"]),
+                "UPDATE sources SET last_success=?, last_new_item=CASE WHEN ?>0 THEN ? ELSE last_new_item END WHERE topic=? AND url=?",
+                (now, added, now, topic, source["url"]),
             )
         return added
 
@@ -316,9 +351,19 @@ class ArticleStore:
         return int(row[0])
 
     @staticmethod
-    def reserved(reservations: tuple[set[str], list[dict]], item: dict) -> bool:
+    def reserved(
+        reservations: tuple[set[str], list[dict]],
+        item: dict,
+        item_vec: list[float] | None = None,
+        recent_vecs: dict[str, list[float]] | None = None,
+    ) -> bool:
         ids, recent = reservations
-        return item["id"] in ids or any(similar_story(item, other) for other in recent)
+        if item["id"] in ids:
+            return True
+        vecs = recent_vecs or {}
+        return any(
+            similar_story(item, other, item_vec, vecs.get(other.get("id", ""))) for other in recent
+        )
 
     def is_reserved(self, destination: str, item: dict) -> bool:
         return self.reserved(self.reservations(destination), item)
@@ -423,6 +468,17 @@ class ArticleStore:
                 (platform, message, position, article),
             )
 
+    def record_stories(self, platform: str, message: str, articles: list[str]) -> None:
+        """Persist all numbered story mappings for a combined digest post in one transaction."""
+        with self.connect() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO message_stories(platform,message,position,article) VALUES(?,?,?,?)",
+                [
+                    (platform, message, position, article)
+                    for position, article in enumerate(articles, 1)
+                ],
+            )
+
     def react_feedback(
         self,
         platform: str,
@@ -445,6 +501,14 @@ class ArticleStore:
                     "SELECT article FROM message_articles WHERE platform=? AND message=?",
                     (platform, message),
                 ).fetchone()
+                if row is None:
+                    # Fallback for single-story posts recorded in message_stories.
+                    rows = db.execute(
+                        "SELECT article FROM message_stories WHERE platform=? AND message=?",
+                        (platform, message),
+                    ).fetchall()
+                    if len(rows) == 1:
+                        row = rows[0]
             else:
                 row = db.execute(
                     "SELECT article FROM message_stories WHERE platform=? AND message=? AND position=?",
@@ -468,17 +532,113 @@ class ArticleStore:
         return True
 
     def feedback_weights(self) -> dict[str, float]:
-        from urllib.parse import urlsplit
-
         weights: dict[str, float] = {}
         with self.connect() as db:
             rows = db.execute(
                 "SELECT a.data,f.useful FROM feedback f JOIN articles a ON a.id=f.article"
             ).fetchall()
         for row in rows:
-            host = urlsplit(json.loads(row[0]).get("link", "")).hostname or ""
-            weights[host] = weights.get(host, 0) + (0.25 if row[1] else -0.25)
+            data = json.loads(row[0])
+            key = source_feedback_key(data.get("link") or data.get("source_url", ""))
+            weights[key] = weights.get(key, 0) + (0.25 if row[1] else -0.25)
         return weights
+
+    def feedback_embeddings(self, model: str) -> tuple[list[list[float]], list[list[float]]]:
+        """Return (liked_vectors, disliked_vectors) for voted stories."""
+        liked: list[list[float]] = []
+        disliked: list[list[float]] = []
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT f.useful, e.vector FROM feedback f
+                JOIN embeddings e ON e.article=f.article AND e.model=?""",
+                (model,),
+            ).fetchall()
+        for useful, blob in rows:
+            vec = array("f", blob).tolist()
+            (liked if useful else disliked).append(vec)
+        return liked, disliked
+
+    def feedback_missing_embeddings(self, model: str, limit: int = 50) -> list[dict]:
+        """Return voted articles that don't yet have an embedding for *model*."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT a.* FROM feedback f
+                JOIN articles a ON a.id=f.article
+                WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.article=f.article AND e.model=?)
+                LIMIT ?""",
+                (model, limit),
+            ).fetchall()
+        return [self._article(row) for row in rows]
+
+    def recent_feedback_headlines(self, limit: int = 10) -> tuple[list[str], list[str]]:
+        """Return up to *limit* most recently voted (liked_titles, disliked_titles)."""
+        liked: list[str] = []
+        disliked: list[str] = []
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT a.data, f.useful FROM feedback f
+                JOIN articles a ON a.id=f.article
+                ORDER BY f.rowid DESC LIMIT ?""",
+                (limit * 2,),
+            ).fetchall()
+        for data_raw, useful in rows:
+            title = str(json.loads(data_raw).get("title") or "").strip()
+            if not title:
+                continue
+            target = liked if useful else disliked
+            if len(target) < limit and title not in target:
+                target.append(title[:160])
+        return liked, disliked
+
+    def latest_topic_story(self, topic: str, position: int) -> str | None:
+        """Return the 1-indexed *position*-th article ID from the most recent post for *topic*."""
+        if position < 1:
+            return None
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT body FROM outbox WHERE LOWER(topic)=LOWER(?) ORDER BY created DESC LIMIT 10",
+                (topic,),
+            ).fetchall()
+        for (body_raw,) in rows:
+            try:
+                body = json.loads(body_raw)
+                articles = (body.get("meta") or {}).get("articles") or []
+            except (ValueError, TypeError):
+                continue
+            if position <= len(articles):
+                return str(articles[position - 1])
+        return None
+
+    def message_articles_for_post(self, platform: str, message: str) -> list[dict]:
+        """Return the ordered article records linked to a posted Slack/Discord message."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT a.* FROM message_stories m
+                JOIN articles a ON a.id=m.article
+                WHERE m.platform=? AND m.message=?
+                ORDER BY m.position ASC""",
+                (platform, message),
+            ).fetchall()
+            if not rows:
+                rows = db.execute(
+                    """SELECT a.* FROM message_articles m
+                    JOIN articles a ON a.id=m.article
+                    WHERE m.platform=? AND m.message=?""",
+                    (platform, message),
+                ).fetchall()
+        return [self._article(row) for row in rows]
+
+    def get_kv(self, key: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
+            return str(row[0]) if row else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO kv_state(key,value,updated) VALUES(?,?,?)",
+                (key, value, time.time()),
+            )
 
     def record_run(self, topic: str, started: float, metrics: dict):
         with self.connect() as db:
@@ -502,7 +662,7 @@ class ArticleStore:
                     """SELECT a.id FROM articles a WHERE
                 (
                     (a.collected<? AND NOT EXISTS (SELECT 1 FROM topic_articles t
-                        WHERE t.article=a.id AND t.state NOT IN ('delivered','rejected')))
+                        WHERE t.article=a.id AND t.state='pending'))
                     OR (a.collected<? AND EXISTS (SELECT 1 FROM articles newer
                         WHERE newer.identity=a.identity AND newer.collected>a.collected))
                 )
@@ -536,7 +696,119 @@ class ArticleStore:
                 (time.time() - 14 * 86400,),
             )
 
+    def source_health(self, stale_days: int = 14) -> dict:
+        """Return failing and stale sources across topics."""
+        stale_cutoff = time.time() - stale_days * 86400
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT topic, url, last_success, last_attempt, status, error, last_new_item FROM sources ORDER BY topic, url"
+            ).fetchall()
+        failing: list[dict] = []
+        stale: list[dict] = []
+        ok_count = 0
+        for row in rows:
+            if row["status"] == "error":
+                failing.append(
+                    {
+                        "topic": row["topic"],
+                        "url": row["url"],
+                        "error": row["error"] or "unknown error",
+                        "last_success": row["last_success"],
+                    }
+                )
+            else:
+                ok_count += 1
+                newest = row["last_new_item"]
+                last_ok = row["last_success"]
+                if newest is not None and newest < stale_cutoff:
+                    stale.append(
+                        {
+                            "topic": row["topic"],
+                            "url": row["url"],
+                            "last_new_item": newest,
+                            "last_success": last_ok,
+                        }
+                    )
+        return {"total": len(rows), "ok": ok_count, "failing": failing, "stale": stale}
+
+    def routing_summary(self, days: int = 7) -> dict:
+        """Aggregate recent routing decisions (including shadow comparisons) for tuning."""
+        since = time.time() - max(1, days) * 86400
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT r.article, r.state, r.topics, r.decided, a.data
+                FROM routes r LEFT JOIN articles a ON a.id=r.article
+                WHERE r.decided>=? ORDER BY r.decided DESC""",
+                (since,),
+            ).fetchall()
+        by_state: dict[str, int] = {}
+        topic_counts: dict[str, int] = {}
+        shadow_topic_counts: dict[str, int] = {}
+        both_evaluated = 0
+        both_same = 0
+        both_none = 0
+        samples: list[dict] = []
+        for row in rows:
+            state = str(row["state"] or "")
+            by_state[state] = by_state.get(state, 0) + 1
+            try:
+                info = json.loads(row["topics"] or "{}")
+            except ValueError:
+                info = {}
+            routed = info.get("routed") or []
+            for entry in routed:
+                if isinstance(entry, (list, tuple)) and entry:
+                    t = str(entry[0])
+                    topic_counts[t] = topic_counts.get(t, 0) + 1
+            shadow_ai = [
+                str(e[0]) for e in (info.get("shadow") or []) if isinstance(e, (list, tuple)) and e
+            ]
+            emb_info = info.get("embedding") or {}
+            emb_routed = [
+                str(e[0])
+                for e in (emb_info.get("routed") or [])
+                if isinstance(e, (list, tuple)) and e
+            ]
+            for t in shadow_ai or emb_routed:
+                shadow_topic_counts[t] = shadow_topic_counts.get(t, 0) + 1
+            if "shadow" in info and "embedding" in info:
+                both_evaluated += 1
+                ai_set = set(shadow_ai)
+                emb_set = set(emb_routed)
+                if ai_set == emb_set:
+                    if not ai_set:
+                        both_none += 1
+                    else:
+                        both_same += 1
+            if len(samples) < 5 and (routed or shadow_ai or emb_routed):
+                title = ""
+                if row["data"]:
+                    try:
+                        title = str(json.loads(row["data"]).get("title") or "")[:90]
+                    except ValueError:
+                        pass
+                samples.append(
+                    {
+                        "title": title or row["article"][:12],
+                        "routed": [e[0] for e in routed if isinstance(e, (list, tuple)) and e],
+                        "ai": shadow_ai,
+                        "embedding": emb_routed,
+                    }
+                )
+        return {
+            "days": days,
+            "total": len(rows),
+            "by_state": by_state,
+            "topic_counts": dict(sorted(topic_counts.items(), key=lambda kv: -kv[1])),
+            "shadow_topic_counts": dict(sorted(shadow_topic_counts.items(), key=lambda kv: -kv[1])),
+            "compared": both_evaluated,
+            "agreed_match": both_same,
+            "agreed_none": both_none,
+            "samples": samples,
+        }
+
     def status(self) -> dict:
+        stale_cutoff = time.time() - 14 * 86400
         with self.connect() as db:
             return {
                 "articles": db.execute("SELECT COUNT(*) FROM articles").fetchone()[0],
@@ -546,6 +818,11 @@ class ArticleStore:
                 "source_errors": db.execute(
                     "SELECT COUNT(*) FROM sources WHERE status='error'"
                 ).fetchone()[0],
+                "stale_sources": db.execute(
+                    "SELECT COUNT(*) FROM sources WHERE status!='error' AND last_new_item IS NOT NULL AND last_new_item<?",
+                    (stale_cutoff,),
+                ).fetchone()[0],
+                "feedback_count": db.execute("SELECT COUNT(*) FROM feedback").fetchone()[0],
                 "last_run": dict(row)
                 if (
                     row := db.execute(

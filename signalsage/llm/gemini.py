@@ -98,9 +98,15 @@ class GeminiLLM(BaseLLM):
         thinking_budget: int | None = None,
         http_client: httpx.AsyncClient | None = None,
         embedding_model: str = "gemini-embedding-001",
+        fallback_models: list[str] | None = None,
     ) -> None:
         self.api_key = api_key
         self.model = model.removeprefix("models/")
+        self.fallback_models = [
+            m.strip().removeprefix("models/")
+            for m in (fallback_models or [])
+            if isinstance(m, str) and m.strip()
+        ]
         self.timeout = timeout
         self.temperature = temperature
         self.min_interval = float(min_interval)
@@ -110,6 +116,8 @@ class GeminiLLM(BaseLLM):
         # under the free tier's requests-per-minute cap instead of tripping 429s.
         self._lock = asyncio.Lock()
         self._last_call = 0.0
+        # Per-model quota cooldown when a non-retryable 429 hits.
+        self._quota_until: dict[str, float] = {}
         # Embedding models have their own quota, so their calls don't queue
         # behind (or count against the spacing of) generateContent calls.
         self.embedding_model = embedding_model.removeprefix("models/")
@@ -183,17 +191,43 @@ class GeminiLLM(BaseLLM):
         json_schema: dict | None = None,
     ) -> str:
         payload = self._payload(system, user, max_tokens, json_mode, json_schema)
+        models = list(dict.fromkeys([self.model, *self.fallback_models]))
+        now = time.monotonic()
+        active_models = [m for m in models if now >= self._quota_until.get(m, 0.0)]
+        if not active_models:
+            wait_s = int(min(self._quota_until.get(m, now) for m in models) - now)
+            raise LLMRateLimitError(
+                f"Gemini free-tier quota cooldown active across configured models (~{max(1, wait_s)}s remaining)"
+            )
+        last_rate_limit: LLMRateLimitError | None = None
+        data: dict | None = None
         async with self._lock:
-            try:
-                if self._client is not None:
-                    data = await self._post(self._client, payload)
-                else:
-                    async with httpx.AsyncClient() as client:
-                        data = await self._post(client, payload)
-            except httpx.TimeoutException:
-                raise RuntimeError(f"Gemini request timed out after {self.timeout}s")
-            except httpx.TransportError as exc:
-                raise RuntimeError(f"Cannot reach the Gemini API: {exc}")
+            for idx, model_name in enumerate(active_models):
+                url = f"{API_BASE}/models/{model_name}:generateContent"
+                try:
+                    if self._client is not None:
+                        data = await self._post(self._client, payload, url=url)
+                    else:
+                        async with httpx.AsyncClient() as client:
+                            data = await self._post(client, payload, url=url)
+                    break
+                except LLMRateLimitError as exc:
+                    self._quota_until[model_name] = time.monotonic() + 900.0
+                    last_rate_limit = exc
+                    if idx + 1 < len(active_models):
+                        logger.warning(
+                            "Gemini model %s rate-limited; falling back to %s",
+                            model_name,
+                            active_models[idx + 1],
+                        )
+                        continue
+                    raise
+                except httpx.TimeoutException:
+                    raise RuntimeError(f"Gemini request timed out after {self.timeout}s")
+                except httpx.TransportError as exc:
+                    raise RuntimeError(f"Cannot reach the Gemini API: {exc}")
+        if data is None:
+            raise last_rate_limit or LLMRateLimitError("Gemini quota exhausted")
 
         blocked = (data.get("promptFeedback") or {}).get("blockReason")
         if blocked:

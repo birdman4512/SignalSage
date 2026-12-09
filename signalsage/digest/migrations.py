@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -61,6 +61,12 @@ MIGRATIONS: dict[int, str] = {
             AND state NOT IN ('pending', 'delivered');
         DELETE FROM routes WHERE state='keywords';
     """,
+    # Persistent key-value state (e.g. CallBudget) and HTTP conditional-GET /
+    # freshness tracking columns on sources.
+    5: """
+        CREATE TABLE IF NOT EXISTS kv_state (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL, updated REAL NOT NULL);
+    """,
 }
 
 
@@ -79,6 +85,15 @@ def migrate(db: sqlite3.Connection) -> None:
             columns = {r[1] for r in db.execute("PRAGMA table_info(topic_articles)")}
             if "routed" not in columns:
                 db.execute("ALTER TABLE topic_articles ADD COLUMN routed TEXT")
+        if version == 5:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sources)")}
+            for col, col_type in (
+                ("etag", "TEXT"),
+                ("last_modified", "TEXT"),
+                ("last_new_item", "REAL"),
+            ):
+                if col not in columns:
+                    db.execute(f"ALTER TABLE sources ADD COLUMN {col} {col_type}")
         if row is None and version == 1:
             db.execute("INSERT INTO schema_version(version) VALUES(?)", (version,))
         else:

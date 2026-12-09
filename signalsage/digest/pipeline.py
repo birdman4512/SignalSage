@@ -12,7 +12,13 @@ from signalsage.llm.base import LLMRateLimitError
 from . import reddit
 from .collection import collect_source, fetch_article_text
 from .fetcher import _transcribe_audio, clean_title, parse_lookback
-from .ranking import contains, fingerprint, score_article, similar_story
+from .ranking import (
+    contains,
+    fingerprint,
+    score_article,
+    semantic_feedback_bonus,
+    similar_story,
+)
 from .routing import (
     CallBudget,
     TopicProfile,
@@ -69,9 +75,37 @@ class DigestPipeline:
         # Every configured source by URL, for per-source settings of routed stories.
         self.source_config: dict[str, dict] = {}
         routing = routing_settings(self.settings)
-        self._route_budget = CallBudget(routing["max_ai_calls_per_day"])
+
+        def _budget_loader(key: str):
+            if not hasattr(self.store, "get_kv"):
+                return None
+
+            def _load() -> list[float]:
+                raw = self.store.get_kv(key)
+                return json.loads(raw) if raw else []
+
+            return _load
+
+        def _budget_saver(key: str):
+            if not hasattr(self.store, "set_kv"):
+                return None
+
+            def _save(calls: list[float]) -> None:
+                self.store.set_kv(key, json.dumps(calls))
+
+            return _save
+
+        self._route_budget = CallBudget(
+            routing["max_ai_calls_per_day"],
+            load=_budget_loader("budget:route_ai"),
+            save=_budget_saver("budget:route_ai"),
+        )
         # The embedding free tier counts every text as a request.
-        self._embed_budget = CallBudget(routing["max_embed_stories_per_day"])
+        self._embed_budget = CallBudget(
+            routing["max_embed_stories_per_day"],
+            load=_budget_loader("budget:embed"),
+            save=_budget_saver("budget:embed"),
+        )
         self._next_ai_route = 0.0
         reddit.configure(self.settings.get("reddit"))
 
@@ -82,17 +116,24 @@ class DigestPipeline:
                 async with self._fetch_limit:
                     cached = self._source_cache.get(source["url"])
                     if cached and time.monotonic() - cached[0] < 60:
-                        return source, cached[1], cached[2]
+                        return source, cached[1], cached[2], cached[3]
+                    validators = (
+                        await self.store.acall("source_validators", topic["name"], source["url"])
+                        if hasattr(self.store, "source_validators")
+                        else {}
+                    )
+                    src_arg = {**source, "_validators": dict(validators)} if validators else source
                     try:
-                        items, error = await collect_source(source)
+                        items, error = await collect_source(src_arg)
                     except Exception as exc:
                         items, error = [], str(exc)
-                    self._source_cache[source["url"]] = (time.monotonic(), items, error)
-                    return source, items, error
+                    val_out = src_arg.get("_validators") or {}
+                    self._source_cache[source["url"]] = (time.monotonic(), items, error, val_out)
+                    return source, items, error, val_out
 
             results = await asyncio.gather(*(fetch(s) for s in topic.get("sources", [])))
             added = 0
-            for source, items, error in results:
+            for source, items, error, validators in results:
                 cutoff = None
                 # A lookback is only a first-install bootstrap bound. Thereafter examine
                 # every available feed entry, including delayed/out-of-order publications.
@@ -102,8 +143,15 @@ class DigestPipeline:
                         or int(self.settings.get("bootstrap_days", 7)) * 86400
                     )
                     cutoff = time.time() - seconds
+                ingest_kwargs: dict = {"bootstrap_cutoff": cutoff}
+                if validators:
+                    ingest_kwargs.update(
+                        etag=validators.get("etag"),
+                        last_modified=validators.get("last_modified"),
+                        not_modified=bool(validators.get("not_modified")),
+                    )
                 added += await self.store.acall(
-                    "ingest", topic["name"], source, items, error, bootstrap_cutoff=cutoff
+                    "ingest", topic["name"], source, items, error, **ingest_kwargs
                 )
                 if error:
                     logger.warning("Source %s failed: %s", source.get("name"), error)
@@ -162,9 +210,12 @@ class DigestPipeline:
             transcript = await _transcribe_audio(article["audio_url"], self.transcriber)
             if transcript:
                 body, kind = transcript, "podcast transcript"
-        elif article.get("link") and self.settings.get("fetch_article_text", True):
+        elif (article.get("external_url") or article.get("link")) and self.settings.get(
+            "fetch_article_text", True
+        ):
+            target_url = article.get("external_url") or article["link"]
             text = await fetch_article_text(
-                article["link"], int(self.settings.get("article_chars", 6000))
+                target_url, int(self.settings.get("article_chars", 6000))
             )
             if text:
                 body, kind = text, "article text"
@@ -210,7 +261,9 @@ class DigestPipeline:
             # Cleaned again here: articles stored before titles
             # were cleaned at fetch time can still hold markup.
             "headline": clean_title(article["title"])[:160],
-            "url": article["link"],
+            "url": article.get("external_url") or article["link"],
+            "discussion_url": article.get("discussion_url") or "",
+            "other_sources": article.get("other_sources") or [],
             "icon": "📰",
             "severity": "low",
             "summary": summary["summary"],
@@ -345,7 +398,7 @@ class DigestPipeline:
             profile = {**self.profile, **topic.get("profile", {})}
             threshold = float(profile.get("minimum_score", 2.5))
             feedback = await self.store.acall("feedback_weights")
-            profile_key = fingerprint([profile, include, exclude, feedback])
+            profile_key = fingerprint([profile, include, exclude])
             candidates = await self.store.acall(
                 "candidates",
                 topic["name"],
@@ -357,15 +410,52 @@ class DigestPipeline:
             reservations = {
                 dest: await self.store.acall("reservations", dest) for dest, _, _ in destinations
             }
+            embed_key = getattr(self.summarizer, "embedding_key", None)
+            cand_vecs: dict[str, list[float]] = {}
+            recent_vecs: dict[str, list[float]] = {}
+            liked_vecs: list[list[float]] = []
+            disliked_vecs: list[list[float]] = []
+            if embed_key and hasattr(self.store, "embeddings"):
+                recent_ids = list(
+                    {
+                        other["id"]
+                        for _, recent in [*reservations.values(), *urgent_seen]
+                        for other in recent
+                        if other.get("id")
+                    }
+                )
+                all_ids = [c["id"] for c in candidates] + recent_ids
+                if all_ids:
+                    all_vecs = await self.store.acall("embeddings", all_ids, embed_key)
+                    cand_vecs = {
+                        c["id"]: all_vecs[c["id"]] for c in candidates if c["id"] in all_vecs
+                    }
+                    recent_vecs = {rid: all_vecs[rid] for rid in recent_ids if rid in all_vecs}
+                if hasattr(self.store, "feedback_embeddings"):
+                    liked_vecs, disliked_vecs = await self.store.acall(
+                        "feedback_embeddings", embed_key
+                    )
             ranked = []
             for article in candidates:
+                art_vec = cand_vecs.get(article["id"])
                 if all(
-                    self.store.reserved(reservations[dest], article) for dest in reservations
-                ) or any(self.store.reserved(seen, article) for seen in urgent_seen):
+                    self.store.reserved(reservations[dest], article, art_vec, recent_vecs)
+                    for dest in reservations
+                ) or any(
+                    self.store.reserved(seen, article, art_vec, recent_vecs) for seen in urgent_seen
+                ):
                     metrics["deduplicated"] += 1
                     continue
+                sem_bonus, sem_reason = semantic_feedback_bonus(art_vec, liked_vecs, disliked_vecs)
                 score, reasons, veto = score_article(
-                    article, profile, include, exclude, feedback, open_topic=not include
+                    article,
+                    profile,
+                    include,
+                    exclude,
+                    feedback,
+                    open_topic=not include,
+                    semantic_bonus=sem_bonus,
+                    semantic_reason=sem_reason,
                 )
                 if article.get("routed") and not veto and score < threshold:
                     # Routing already judged it relevant here; don't ask again.
@@ -397,26 +487,78 @@ class DigestPipeline:
             ranked.sort(
                 key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True
             )
+            clustered: list[dict] = []
+            for article in ranked:
+                vec_a = cand_vecs.get(article["id"])
+                rep = next(
+                    (
+                        existing
+                        for existing in clustered
+                        if similar_story(article, existing, vec_a, cand_vecs.get(existing["id"]))
+                    ),
+                    None,
+                )
+                if rep is not None:
+                    metrics["deduplicated"] += 1
+                    src = str(article.get("source_name") or "").strip()
+                    others = rep.setdefault("other_sources", [])
+                    if src and src != rep.get("source_name") and src not in others:
+                        others.append(src)
+                        base = rep.setdefault("_base_score", rep["relevance_score"])
+                        rep["relevance_score"] = base + min(1.5, 0.5 * len(others))
+                        rep["reasons"] = [
+                            r for r in rep["reasons"] if not r.startswith("Covered by ")
+                        ]
+                        rep["reasons"].append(f"Covered by {len(others) + 1} sources")
+                else:
+                    clustered.append(article)
+            clustered.sort(
+                key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True
+            )
             selected: list[dict] = []
             tried: set[str] = set()
             # Bound model work even when a feed or first-install backlog is large:
-            # at most top_n * 2 distinct stories are considered per run.
+            # at most top_n * 2 distinct stories are considered per run, with a
+            # soft per-source diversity cap that backfills if needed.
+            max_per_source = max(
+                0, int(topic.get("max_per_source", self.settings.get("max_per_source", 2)))
+            )
             window: list[dict] = []
-            for article in ranked:
+            deferred_source: list[dict] = []
+            source_counts: dict[str, int] = {}
+            for article in clustered:
                 if len(window) >= top_n * 2:
                     break
-                if any(similar_story(article, other) for other in window):
-                    metrics["deduplicated"] += 1
-                    continue
                 if time.monotonic() < self._generation_retry.get(article["id"], 0):
                     continue
+                src_key = str(article.get("source_url") or article.get("source_name") or "").strip()
+                if (
+                    max_per_source > 0
+                    and src_key
+                    and source_counts.get(src_key, 0) >= max_per_source
+                ):
+                    deferred_source.append(article)
+                    continue
+                window.append(article)
+                if src_key:
+                    source_counts[src_key] = source_counts.get(src_key, 0) + 1
+            for article in deferred_source:
+                if len(window) >= top_n * 2:
+                    break
                 window.append(article)
             borderline = [a for a in window if a["relevance_score"] < threshold]
-            verdicts = (
-                await self._judge_all(borderline, {**profile, "keywords": include})
-                if borderline
-                else {}
-            )
+            verdicts: dict = {}
+            if borderline:
+                judge_profile = {**profile, "keywords": include, "topic_name": topic["name"]}
+                if topic.get("description"):
+                    judge_profile["topic_description"] = str(topic["description"]).strip()
+                if hasattr(self.store, "recent_feedback_headlines"):
+                    liked_ex, disliked_ex = await self.store.acall("recent_feedback_headlines", 8)
+                    if liked_ex:
+                        judge_profile["liked_examples"] = liked_ex
+                    if disliked_ex:
+                        judge_profile["disliked_examples"] = disliked_ex
+                verdicts = await self._judge_all(borderline, judge_profile)
             awaiting: list[dict] = []  # selected, still needing a model summary
             cache_key = self.summarizer.cache_key
             for article in window:
@@ -512,25 +654,37 @@ class DigestPipeline:
                 else int(topic.get("headline_count", self.settings.get("headline_count", 5)))
             )
             headlines: list[dict] = []
-            for article in ranked:
+            for article in clustered:
                 if len(headlines) >= headline_count:
                     break
+                vec_a = cand_vecs.get(article["id"])
                 if (
                     article["id"] in tried
                     or article["relevance_score"] < threshold
-                    or any(similar_story(article, other) for other in selected + headlines)
+                    or any(
+                        similar_story(article, other, vec_a, cand_vecs.get(other["id"]))
+                        for other in selected + headlines
+                    )
                 ):
                     continue
                 headlines.append(article)
             individual = self.post_mode(topic) == "individual"
             for destination, notify, channel in destinations:
                 articles = [
-                    a for a in selected if not self.store.reserved(reservations[destination], a)
+                    a
+                    for a in selected
+                    if not self.store.reserved(
+                        reservations[destination], a, cand_vecs.get(a["id"]), recent_vecs
+                    )
                 ]
                 if not articles:
                     continue
                 extras = [
-                    a for a in headlines if not self.store.reserved(reservations[destination], a)
+                    a
+                    for a in headlines
+                    if not self.store.reserved(
+                        reservations[destination], a, cand_vecs.get(a["id"]), recent_vecs
+                    )
                 ]
                 # "combined": every story in one message. "individual": one message
                 # per story, with the headline-only extras on the last one.
@@ -538,7 +692,13 @@ class DigestPipeline:
                 for number, group in enumerate(groups, 1):
                     group_extras = extras if number == len(groups) else []
                     body = self._digest_body(
-                        channel, group, group_extras, urgent, urgent_route, single=individual
+                        channel,
+                        group,
+                        group_extras,
+                        urgent,
+                        urgent_route,
+                        single=individual,
+                        icon=str(topic.get("icon") or ""),
                     )
                     owner = getattr(notify, "__self__", None)
                     if owner is not None and hasattr(owner, "digest_payloads"):
@@ -572,9 +732,27 @@ class DigestPipeline:
         urgent: bool,
         urgent_route: bool,
         single: bool = False,
+        icon: str = "",
     ) -> dict:
         """One outbox message: *articles* numbered in order, *extras* as headline links."""
         cards = [a["card"] for a in articles]
+        meta: dict = {
+            "top_stories_count": len(cards),
+            "compact": True,
+            # The message's stories, numbered in this order for rating reactions.
+            "combined": True,
+            "single": single,
+            "bare": urgent,
+            "urgent_route": urgent_route,
+            "preserve_order": True,
+            "articles": [a["id"] for a in articles],
+            "seed_votes": bool(self.settings.get("seed_vote_reactions", True)),
+            "images": list(
+                dict.fromkeys(a["source_image_url"] for a in articles if a.get("source_image_url"))
+            ),
+        }
+        if icon:
+            meta["icon"] = icon
         return {
             "channel": channel,
             "summary": json.dumps(
@@ -587,23 +765,7 @@ class DigestPipeline:
                     ],
                 }
             ),
-            "meta": {
-                "top_stories_count": len(cards),
-                "compact": True,
-                # The message's stories, numbered in this order for rating reactions.
-                "combined": True,
-                "single": single,
-                "bare": urgent,
-                "urgent_route": urgent_route,
-                "preserve_order": True,
-                "articles": [a["id"] for a in articles],
-                "seed_votes": bool(self.settings.get("seed_vote_reactions", True)),
-                "images": list(
-                    dict.fromkeys(
-                        a["source_image_url"] for a in articles if a.get("source_image_url")
-                    )
-                ),
-            },
+            "meta": meta,
         }
 
     async def route(self, topics: list[dict]) -> dict:
@@ -688,6 +850,7 @@ class DigestPipeline:
                 waiting = await self._route_with_embeddings(
                     waiting, targets, cfg, embed_mode, metrics
                 )
+                await self._backfill_feedback_embeddings(cfg, metrics)
             if ai_mode in ("shadow", "on"):
                 await self._route_with_model(waiting, targets, cfg, ai_mode, metrics)
             else:
@@ -749,6 +912,30 @@ class DigestPipeline:
                 )
             )
         logger.info("Routing (shadow) %r: %s", article["title"][:80], "; ".join(parts))
+
+    async def _backfill_feedback_embeddings(self, cfg: dict, metrics: dict) -> None:
+        """Ensure voted stories have stored embeddings even if they bypassed routing."""
+        if not hasattr(self.summarizer, "embed_texts") or not hasattr(
+            self.store, "feedback_missing_embeddings"
+        ):
+            return
+        key = self.summarizer.embedding_key
+        missing = await self.store.acall("feedback_missing_embeddings", key, 50)
+        if not missing:
+            return
+        size = max(1, min(100, int(cfg["embed_batch_size"])))
+        for start in range(0, len(missing), size):
+            chunk = missing[start : start + size]
+            if self._embed_budget.available() < len(chunk):
+                return
+            self._embed_budget.spend(len(chunk))
+            metrics["embed_calls"] += 1
+            try:
+                new = await self.summarizer.embed_texts([embedding_text(a) for a in chunk])
+            except Exception:
+                return
+            fresh = {a["id"]: v for a, v in zip(chunk, new, strict=True)}
+            await self.store.acall("save_embeddings", key, fresh)
 
     async def _embed_articles(self, articles: list[dict], metrics: dict) -> tuple[dict, bool]:
         """({article id: unit vector}, ok), from the store or new embedding calls.
@@ -925,10 +1112,16 @@ class DigestPipeline:
     def _record_message(self, platform: str, message: str, meta: dict, index: int) -> None:
         articles = meta.get("articles") or []
         try:
-            if meta.get("combined"):
-                if index == 0:
-                    for position, article in enumerate(articles, 1):
-                        self.store.record_story(platform, message, position, article)
+            if meta.get("single"):
+                if articles:
+                    self.store.record_message(platform, message, articles[0])
+            elif meta.get("combined"):
+                if index == 0 and articles:
+                    if hasattr(self.store, "record_stories"):
+                        self.store.record_stories(platform, message, articles)
+                    else:
+                        for position, article in enumerate(articles, 1):
+                            self.store.record_story(platform, message, position, article)
             elif index < len(articles):
                 self.store.record_message(platform, message, articles[index])
         except Exception as exc:  # never fail (and so re-post) a delivered message
@@ -957,13 +1150,24 @@ class DigestPipeline:
                 if notify is None:
                     continue  # retain pending rows when a platform is temporarily disabled
                 body = json.loads(row["body"])
+
+                async def _ack_async(offset, key=row["id"]):
+                    await self.store.acall("acknowledge", key, offset)
+
+                async def _sent_async(index, message, platform=platform, raw_meta=body["meta"]):
+                    await asyncio.to_thread(
+                        self._record_message, platform, message, raw_meta, index
+                    )
+
                 meta = body["meta"] | {
                     "_delivery_id": row["id"],
                     "_offset": row["offset"],
                     "_ack": lambda offset, key=row["id"]: self.store.acknowledge(key, offset),
+                    "_ack_async": _ack_async,
                     "_sent": lambda index, message, platform=platform, meta=body["meta"]: (
                         self._record_message(platform, message, meta, index)
                     ),
+                    "_sent_async": _sent_async,
                 }
                 if "payloads" in body:
                     meta["_payloads"] = body["payloads"]

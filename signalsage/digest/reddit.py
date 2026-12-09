@@ -95,15 +95,20 @@ def _to_item(post: dict) -> dict | None:
     link = "https://www.reddit.com" + permalink
     body = str(post.get("selftext") or "").strip()
     external = str(post.get("url") or "")
-    if not body and external and not is_reddit(external):
+    has_external = bool(external and not is_reddit(external))
+    if not body and has_external:
         body = f"{title}\nLinked article: {external}"
-    return {
+    item = {
         "title": title,
         "link": link,
         "summary": body[:12000],
         "published_ts": float(post["created_utc"]) if post.get("created_utc") else None,
         "guid": str(post.get("name") or ""),
     }
+    if has_external:
+        item["external_url"] = external
+        item["discussion_url"] = link
+    return item
 
 
 async def collect(feed_url: str) -> tuple[list[dict], str | None]:

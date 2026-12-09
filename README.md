@@ -8,6 +8,8 @@ Post an IP, domain, URL, file hash, email, CVE or ASN in a monitored channel. Si
 
 The news pipeline reuses the same processor to enrich CVEs mentioned in shortlisted articles.
 
+Set `intel.auto_enrich: false` to stop scanning chat automatically (`!osint` and CVE enrichment in digests still work), or list channels under `slack.ioc_channels` / `discord.ioc_channels` to scan only those (empty means every monitored channel).
+
 ## News pipeline
 
 ```text
@@ -38,7 +40,7 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Without `GEMINI_API_KEY` the bot runs IOC enrichment only. Gemini calls are batched (8 articles per call) and spaced `gemini_min_interval` seconds apart (default 6) to stay inside the free tier's per-minute and per-day quotas. Free-tier quotas change often, and Google may use free-tier prompts to improve its products. For unattended hosting see [deploy/README.md](deploy/README.md).
+Without `GEMINI_API_KEY` the bot runs IOC enrichment only. `digest.gemini_fallback_models` lists models to try when the primary model's daily quota runs out; a model that hits its quota is skipped for 15 minutes. Gemini calls are batched (8 articles per call) and spaced `gemini_min_interval` seconds apart (default 6) to stay inside the free tier's per-minute and per-day quotas. Free-tier quotas change often, and Google may use free-tier prompts to improve its products. For unattended hosting see [deploy/README.md](deploy/README.md).
 
 ## Personalize
 
@@ -57,6 +59,8 @@ digest:
 
 A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its own sources (routed stories still have to be picked by routing).
 
+Reply to a digest post (in its Slack thread, or as a Discord reply) to ask a question about its stories; Gemini answers from those articles only.
+
 YAML keywords seed the persistent keyword store once; later edits use commands:
 
 ```text
@@ -69,6 +73,9 @@ YAML keywords seed the persistent keyword store once; later edits use commands:
 !digest keywords news add "local LLM"
 !digest keywords news exclude sponsored
 !digest feedback <article-id> useful|less
+!digest useful news 2           rate story 2 of the topic's latest post (or: less)
+!digest sources                 failing sources and sources with no new items in 14+ days
+!digest routing 7               routing decisions over N days, embedding vs AI agreement
 !osint ip 8.8.8.8
 !osint domain example.com
 !osint email user@example.com
@@ -139,7 +146,9 @@ Back up `data/` (stop the bot first, or use SQLite's backup API). It must be wri
 
 Collection and each source's checkpoint commit together. Exact rendered messages, article reservations and per-message acknowledgements survive restarts; retries use exponential backoff and Slack's `Retry-After`. Canonical URLs strip tracking parameters, content hashes distinguish revisions, and title/content comparison reduces syndication duplicates before model calls. Delivery is **at least once**: a crash between Slack accepting a message and the local acknowledgement can still duplicate it.
 
-A fresh store imports up to `bootstrap_days` (7) of feed history; a topic's `lookback` only bounds that first import. Stories older than `max_article_age_days` (8) are never posted. Completed history is pruned after `retention_days`; undelivered articles and feedback are kept. No poller can recover entries a publisher has already removed from its feed.
+Feeds are fetched with conditional GET (`ETag` / `Last-Modified`), so unchanged feeds cost one small request. Two stories count as the same when they share a link, have closely matching headlines and content, mention the same CVE within 48 hours with no new development (a story that adds "exploited", "patched", "proof of concept", "ransomware" or "emergency" stays separate), or have near-identical embeddings (≥ 0.88) and largely shared headlines. Stories naming different CVEs never merge. Each run takes at most `max_per_source` (default 2, `0` for no limit; global or per topic) stories from one source while others have candidates.
+
+A fresh store imports up to `bootstrap_days` (7) of feed history; a topic's `lookback` only bounds that first import. Stories older than `max_article_age_days` (8) are never posted. After `retention_days`, articles are deleted unless they are still waiting for a topic, sitting in the outbox, or have feedback; this includes stories that were collected but never posted. Superseded versions of a page go after 2 days. No poller can recover entries a publisher has already removed from its feed.
 
 ## Operations
 

@@ -210,3 +210,81 @@ async def test_oversized_audio_is_skipped(monkeypatch):
         await fetcher._download_and_transcribe("https://pod.example/long.mp3", transcriber) is None
     )
     transcriber.assert_not_awaited()
+
+
+@respx.mock
+async def test_audio_redirect_to_private_host_is_blocked(monkeypatch):
+    from signalsage.digest import fetcher
+
+    monkeypatch.setattr(fetcher, "_resolve_is_public_host", AsyncMock(side_effect=[True, False]))
+    route = respx.get("https://pod.example/ep.mp3").mock(
+        return_value=httpx.Response(302, headers={"location": "http://169.254.169.254/latest"})
+    )
+    transcriber = AsyncMock()
+    assert await fetcher._download_and_transcribe("https://pod.example/ep.mp3", transcriber) is None
+    assert route.call_count == 1
+    transcriber.assert_not_awaited()
+
+
+def test_web_content_extraction_strips_boilerplate():
+    from signalsage.digest.fetcher import _extract_web_content
+
+    page = """
+    <html><head><title>Patch Released | Example</title></head><body>
+      <div class="cookie-banner"><p>Accept all cookies to continue reading our site today.</p></div>
+      <article>
+        <p>The vendor released an emergency security update fixing CVE-2026-4444 in the gateway.</p>
+        <p>Administrators should apply version 4.2 immediately across production clusters.</p>
+      </article>
+      <div class="newsletter-subscribe"><p>Subscribe to our daily newsletter for updates!</p></div>
+    </body></html>
+    """
+    text, title = _extract_web_content(page, 2000)
+    assert title == "Patch Released"
+    assert "CVE-2026-4444" in text
+    assert "cookies" not in text.lower()
+    assert "newsletter" not in text.lower()
+
+
+def test_web_content_extraction_keeps_article_with_boilerplate_like_classes():
+    from signalsage.digest.fetcher import _extract_web_content
+
+    body = "".join(
+        f"<p>Paragraph {i}: attackers used social engineering to reach the help desk "
+        f"and reset credentials for privileged accounts at the company.</p>"
+        for i in range(4)
+    )
+    page = f"""
+    <html><head><title>Help Desk Breach</title></head>
+    <body class="post tag-social-engineering share-enabled">
+      <article class="post tag-social-engineering">
+        <div class="entry-content share-enabled">{body}</div>
+      </article>
+      <div class="related-posts"><p>You may also like these other stories.</p></div>
+    </body></html>
+    """
+    text, _ = _extract_web_content(page, 4000)
+    assert "privileged accounts" in text
+    assert "also like" not in text.lower()
+
+
+async def test_extract_feed_items_captures_reddit_external_and_hn_discussion():
+    feed_data = {
+        "entries": [
+            {
+                "title": "Cool research",
+                "link": "https://www.reddit.com/r/netsec/comments/123/cool/",
+                "summary": 'submitted by u/test <a href="https://research.example.com/paper">[link]</a>',
+            },
+            {
+                "title": "HN story",
+                "link": "https://blog.example.org/post",
+                "comments": "https://news.ycombinator.com/item?id=999",
+                "summary": "Comments",
+            },
+        ]
+    }
+    items = await _extract_feed_items(feed_data, max_chars=3000)
+    assert items[0]["external_url"] == "https://research.example.com/paper"
+    assert items[0]["discussion_url"] == "https://www.reddit.com/r/netsec/comments/123/cool/"
+    assert items[1]["discussion_url"] == "https://news.ycombinator.com/item?id=999"

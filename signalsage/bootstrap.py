@@ -64,7 +64,7 @@ def build_providers(config: dict, client: httpx.AsyncClient) -> list[BaseProvide
     return providers
 
 
-def build_llm(digest: dict) -> BaseLLM | None:
+def build_llm(digest: dict, http_client: httpx.AsyncClient | None = None) -> BaseLLM | None:
     """The digest/IOC-assessment model, or None when no Gemini key is configured."""
     api_key = digest.get("gemini_api_key")
     if not api_key:
@@ -77,5 +77,7 @@ def build_llm(digest: dict) -> BaseLLM | None:
         temperature=float(digest.get("temperature", 0)),
         min_interval=float(digest.get("gemini_min_interval", 6)),
         thinking_budget=None if budget is None or budget == "" else int(budget),
+        http_client=http_client,
         embedding_model=digest.get("gemini_embedding_model") or "gemini-embedding-001",
+        fallback_models=digest.get("gemini_fallback_models") or [],
     )
