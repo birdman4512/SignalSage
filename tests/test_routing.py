@@ -84,7 +84,7 @@ def linked(pipeline, article_id):
 
 
 async def test_headline_keyword_routes_a_story_from_another_topics_source(tmp_path):
-    pipeline, dest = make(tmp_path, {"ai": "off"})
+    pipeline, dest = make(tmp_path, {"keywords": "on", "ai": "off", "embeddings": "off"})
     story = ingest(pipeline, "CVE-2026-1 patched in browser", "https://world.test/1")
     metrics = await pipeline.route(TOPICS)
     assert metrics["keyword"] == 1
@@ -163,8 +163,8 @@ async def test_route_batch_only_accepts_each_articles_allowed_topics():
     llm.complete.return_value = json.dumps(
         {
             "routes": [
-                {"art_id": "a1", "topics": ["Tech", "Vulns", "Made up"], "reason": "fits"},
-                {"art_id": "zzz", "topics": ["Tech"], "reason": "unknown id"},
+                {"n": "1", "topics": ["Tech", "Vulns", "Made up"], "reason": "fits"},
+                {"n": "7", "topics": ["Tech"], "reason": "unknown number"},
             ]
         }
     )
@@ -341,3 +341,78 @@ def test_old_embeddings_are_pruned_unless_voted(tmp_path):
         db.execute("INSERT INTO feedback VALUES('b','user',1)")
     store.prune()
     assert list(store.embeddings(["a", "b"], "m")) == ["b"]
+
+
+async def test_keyword_routing_is_shadow_by_default(tmp_path, caplog):
+    pipeline, _ = make(tmp_path, {"ai": "off", "embeddings": "off"})
+    story = ingest(pipeline, "CVE-2026-9 patched in browser", "https://world.test/k1")
+    with caplog.at_level("INFO"):
+        await pipeline.route(TOPICS)
+    assert linked(pipeline, story) == ["World"]
+    assert "keywords → Vulns" in caplog.text
+    with pipeline.store.connect() as db:
+        record = json.loads(db.execute("SELECT topics FROM routes").fetchone()[0])
+    assert record["keyword"] == ["Vulns"] and record["routed"] == []
+
+
+async def test_shadow_keyword_match_is_still_offered_to_the_model(tmp_path):
+    route_batch = AsyncMock(side_effect=lambda arts, t: {a["id"]: ([], "none") for a in arts})
+    pipeline, _ = make(tmp_path, {"ai": "on", "embeddings": "off"}, route_batch)
+    story = ingest(pipeline, "CVE-2026-8 found in a recipe app", "https://world.test/k2")
+    await pipeline.route(TOPICS)
+    assert "Vulns" in route_batch.await_args.args[0][0]["_choices"]
+    assert linked(pipeline, story) == ["World"]  # the model said no
+
+
+async def test_embedding_per_pass_limit_defers_the_rest(tmp_path):
+    route_batch = AsyncMock(return_value={})
+    pipeline, _ = make(
+        tmp_path,
+        {"embeddings": "on", "ai": "on", "embed_batch_size": 1, "max_embed_per_pass": 1},
+        route_batch,
+    )
+    with_embeddings(pipeline)
+    ingest(pipeline, "Home router flaw", "https://world.test/d1")
+    ingest(pipeline, "Another router flaw", "https://world.test/d2")
+    metrics = await pipeline.route(TOPICS)
+    assert metrics["deferred"] == 1
+    assert len(route_batch.await_args.args[0]) == 1  # only the embedded story
+
+
+async def test_embedding_daily_cap_falls_back_to_the_model(tmp_path):
+    route_batch = AsyncMock(return_value={})
+    pipeline, _ = make(
+        tmp_path,
+        {"embeddings": "on", "ai": "on", "max_embed_stories_per_day": 2},  # topics use both
+        route_batch,
+    )
+    with_embeddings(pipeline)
+    ingest(pipeline, "Home router flaw", "https://world.test/d3")
+    await pipeline.route(TOPICS)
+    assert len(route_batch.await_args.args[0]) == 1
+
+
+def test_migration_4_undoes_unposted_keyword_routes(tmp_path):
+    from signalsage.digest.migrations import MIGRATIONS
+
+    db = sqlite3.connect(tmp_path / "a.sqlite3")
+    db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for version in (1, 2, 3):
+        db.executescript(MIGRATIONS[version])
+        if version == 2:
+            db.execute("ALTER TABLE topic_articles ADD COLUMN routed TEXT")
+    db.execute("INSERT INTO schema_version VALUES(3)")
+    db.executemany(
+        "INSERT INTO topic_articles(topic,article,state,routed) VALUES(?,?,?,?)",
+        [
+            ("Sec", "a", "discovered", "keyword match (3)"),
+            ("Sec", "b", "delivered", "keyword match (3)"),
+            ("Sec", "c", "discovered", None),
+        ],
+    )
+    db.execute("INSERT INTO routes VALUES('a','keywords','{}',0)")
+    db.commit()
+    migrate(db)
+    left = sorted(r[0] for r in db.execute("SELECT article FROM topic_articles"))
+    assert left == ["b", "c"]
+    assert db.execute("SELECT COUNT(*) FROM routes").fetchone()[0] == 0

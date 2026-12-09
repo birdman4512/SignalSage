@@ -81,7 +81,7 @@ def validate_config(config: dict) -> dict:
         if routing is not None and routing is not False:
             if not isinstance(routing, dict):
                 raise ConfigError("digest.routing must be a mapping")
-            for stage in ("ai", "embeddings"):
+            for stage in ("keywords", "ai", "embeddings"):
                 value = str(routing.get(stage, "shadow")).strip().lower()
                 if value not in ("off", "shadow", "on"):
                     raise ConfigError(f"digest.routing.{stage} must be one of: off, shadow, on")
@@ -102,10 +102,11 @@ def validate_config(config: dict) -> dict:
                 "max_topics_per_story",
                 "ai_batch_size",
                 "max_age_hours",
+                "embed_batch_size",
             ):
                 if key in routing:
                     _positive_number(routing[key], f"digest.routing.{key}")
-            for key in ("max_ai_calls_per_day", "max_embed_calls_per_day"):
+            for key in ("max_ai_calls_per_day", "max_embed_stories_per_day", "max_embed_per_pass"):
                 if key in routing:
                     _positive_number(routing[key], f"digest.routing.{key}", allow_zero=True)
         urgent = digest.get("urgent")

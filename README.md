@@ -92,13 +92,13 @@ Every site is listed once in [config/sources.yaml](config/sources.yaml) (private
 
 A topic with a `description` is **routed**: it also gets matching stories from every other source. After each collection, stories from the last `max_age_hours` (24) are offered to each routed topic:
 
-1. **Keywords:** a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost.
+1. **Keywords:** a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost. Generic keywords (`cve`) match far too much for this, so the stage starts in shadow.
 2. **Embeddings:** every `interval_minutes` (60), the rest are compared by meaning with each topic's description (`gemini_embedding_model`, up to 100 stories per call, on the embedding model's own quota). Similarity at or above `similarity_route` (0.80) routes; below `similarity_skip` (0.65) rules a topic out.
 3. **Gemini:** only the uncertain middle goes to the chat model, `ai_batch_size` (40) headlines per call, within `max_ai_calls_per_day` (24, rolling). It can only pick from the routed topics' names; it never sets a channel.
 
 A story is routed to at most `max_topics_per_story` (1) extra topics, and once posted in a channel it isn't posted there again. Topics without a description (Ham Radio, Solar, Government Advisories, SEQ Weather) only see their own sources. Whole-page sources and warnings set `share: false`.
 
-Both model stages start in `shadow` mode (`digest.routing.embeddings` and `digest.routing.ai`): they decide and record, but only log, side by side:
+All three stages start in `shadow` mode (`digest.routing.keywords`, `embeddings` and `ai`): they decide and record, but only log, side by side:
 
 ```text
 Routing (shadow) 'Home router flaw lets attackers in': AI → Vulnerability Alerts; embeddings → none (best 0.74); unsure: Vulnerability Alerts

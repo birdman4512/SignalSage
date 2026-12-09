@@ -132,23 +132,28 @@ digest:
 
   # Routing: stories from every source (config/sources.yaml) are offered to each
   # topic that has a `description`, in three stages:
-  #   1. a headline keyword match routes a story straight away (no model calls);
+  #   1. keywords: a topic keyword in the headline (no model calls);
   #   2. every interval_minutes, embeddings (gemini_embedding_model, its own
-  #      quota) compare the rest with each topic's description: similarity at or
+  #      quota) compare stories with each topic's description: similarity at or
   #      above similarity_route routes, below similarity_skip rules a topic out;
   #   3. what's left goes to Gemini in batches to pick topics from that list.
-  # Each stage: off; shadow = decide but only log ("Routing (shadow) ...: AI → ...;
-  # embeddings → ...") and record; on = act. `routing: false` turns it all off.
-  # The log also prints the similarity spread each pass, for tuning thresholds.
+  # Each stage: off; shadow = decide but only log ("Routing (shadow) ...:
+  # keywords → ...; AI → ...; embeddings → ...") and record; on = act.
+  # `routing: false` turns it all off. The log also prints the similarity spread
+  # each pass, for tuning thresholds. Generic keywords ("cve") match far too
+  # much for routing, so keep `keywords` in shadow unless a topic's are specific.
   routing:
+    keywords: shadow
     embeddings: shadow
     ai: shadow
     interval_minutes: 60
     max_topics_per_story: 1        # extra topics a story can be routed to
     similarity_route: 0.80
     similarity_skip: 0.65
-    max_embed_calls_per_day: 200   # rolling 24 h; up to 100 stories per call
-    max_ai_calls_per_day: 24       # rolling 24 h; beyond it, keyword routing only
+    embed_batch_size: 50           # stories per embedding call; calls are paced to the
+    max_embed_per_pass: 200        #   free tier's 100 stories/minute; newest first
+    max_embed_stories_per_day: 900 # rolling 24 h; the free tier counts each story
+    max_ai_calls_per_day: 24       # rolling 24 h; beyond it, stories stay unrouted
     ai_batch_size: 40              # stories per Gemini call (headline + short excerpt)
     max_age_hours: 24              # stories older than this are never routed
 

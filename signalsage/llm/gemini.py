@@ -44,6 +44,7 @@ _TRANSCRIBE_PROMPT = (
     "Leave out advertisements and sponsor reads."
 )
 _MAX_RETRIES = 2
+_EMBED_SECONDS_PER_TEXT = 0.75  # 80 texts a minute, under the free tier's 100
 
 
 def _clean_schema(schema):
@@ -109,7 +110,7 @@ class GeminiLLM(BaseLLM):
         # behind (or count against the spacing of) generateContent calls.
         self.embedding_model = embedding_model.removeprefix("models/")
         self._embed_lock = asyncio.Lock()
-        self._last_embed = 0.0
+        self._embed_ready = 0.0
         logger.info("Gemini LLM: model=%s min_interval=%.1fs", self.model, self.min_interval)
 
     def _payload(self, system: str, user: str, max_tokens: int, json_mode: bool, json_schema):
@@ -207,10 +208,9 @@ class GeminiLLM(BaseLLM):
         return text
 
     async def _wait_embed_turn(self) -> None:
-        wait = self._last_embed + 1.0 - time.monotonic()
+        wait = self._embed_ready - time.monotonic()
         if wait > 0:
             await asyncio.sleep(wait)
-        self._last_embed = time.monotonic()
 
     async def embed(self, texts: list[str], dimensions: int = 256) -> list[list[float]]:
         """One embedding per text, in order, from a single batchEmbedContents call.
@@ -237,15 +237,20 @@ class GeminiLLM(BaseLLM):
         url = f"{API_BASE}/{model}:batchEmbedContents"
         async with self._embed_lock:
             try:
-                if self._client is not None:
-                    data = await self._post(
-                        self._client, payload, url=url, wait=self._wait_embed_turn
-                    )
-                else:
-                    async with httpx.AsyncClient() as client:
+                try:
+                    if self._client is not None:
                         data = await self._post(
-                            client, payload, url=url, wait=self._wait_embed_turn
+                            self._client, payload, url=url, wait=self._wait_embed_turn
                         )
+                    else:
+                        async with httpx.AsyncClient() as client:
+                            data = await self._post(
+                                client, payload, url=url, wait=self._wait_embed_turn
+                            )
+                finally:
+                    # The free tier counts each text as a request (100 a
+                    # minute), so space the next call by this one's size.
+                    self._embed_ready = time.monotonic() + len(texts) * _EMBED_SECONDS_PER_TEXT
             except httpx.TimeoutException:
                 raise RuntimeError(f"Gemini embedding request timed out after {self.timeout}s")
             except httpx.TransportError as exc:
