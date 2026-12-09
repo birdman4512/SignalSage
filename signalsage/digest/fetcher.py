@@ -12,6 +12,7 @@ import socket
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -36,6 +37,23 @@ _BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/
 # production host): Reddit 429s, DX World and bom.gov.au 403, and
 # cyber.gov.au (ASD's ACSC) hangs until the request times out.
 _BROWSER_UA_HOSTS = ("reddit.com", "dx-world.net", "cyber.gov.au", "bom.gov.au")
+
+_shared_client: httpx.AsyncClient | None = None
+
+
+def set_http_client(client: httpx.AsyncClient | None) -> None:
+    """Share a long-lived httpx.AsyncClient across feed and article fetches."""
+    global _shared_client
+    _shared_client = client
+
+
+@asynccontextmanager
+async def _http_client(timeout: float):
+    if _shared_client is not None:
+        yield _shared_client
+    else:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            yield client
 
 
 def _user_agent(url: str) -> str:
@@ -251,55 +269,67 @@ async def _transcribe_audio(audio_url: str, transcriber: Transcriber) -> str | N
 async def _download_and_transcribe(audio_url: str, transcriber: Transcriber) -> str | None:
     logger.info("Downloading audio for transcription: %s", audio_url)
 
-    # SSRF guard: only allow http(s) URLs whose host resolves to a public address.
-    # A malicious or compromised feed could otherwise redirect this fetch to
-    # cloud-metadata endpoints or internal services.
-    parsed = urlparse(audio_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        logger.warning("Refusing audio URL with disallowed scheme/host: %s", audio_url)
-        return None
-    if not await _resolve_is_public_host(parsed.hostname):
-        logger.warning("Refusing audio URL — host resolves to non-public address: %s", audio_url)
-        return None
-
     tmp_path: str | None = None
     total = 0
     mime = "audio/mpeg"
+    current_url = audio_url
     try:
-        # max_redirects keeps the redirect chain short; even after the upfront
-        # host check, the server could 302 toward an internal address.
+        # Validate every redirect hop manually so a compromised feed cannot 302
+        # toward cloud-metadata or internal network addresses.
         async with httpx.AsyncClient(
             timeout=60,
-            follow_redirects=True,
-            max_redirects=_MAX_AUDIO_REDIRECTS,
+            follow_redirects=False,
             headers={"User-Agent": _DEFAULT_UA},
         ) as client:
-            async with client.stream("GET", audio_url) as resp:
-                resp.raise_for_status()
-                content_length = int(resp.headers.get("content-length", 0))
-                if content_length and content_length > _MAX_AUDIO_BYTES:
+            for _ in range(_MAX_AUDIO_REDIRECTS + 1):
+                parsed = urlparse(current_url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username:
                     logger.warning(
-                        "Audio file too large (%d MB), skipping: %s",
-                        content_length // (1024 * 1024),
-                        audio_url,
+                        "Refusing audio URL with disallowed scheme/host: %s", current_url
                     )
                     return None
-
-                suffix = Path(audio_url.split("?")[0]).suffix.lower() or ".mp3"
-                served = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-                mime = served if served.startswith("audio/") else _AUDIO_MIME.get(suffix, mime)
-                # delete=False so the file can be re-opened for upload; the outer
-                # finally block guarantees cleanup on every exit path.
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                    tmp_path = tmp.name
-                    async for chunk in resp.aiter_bytes(chunk_size=65536):
-                        total += len(chunk)
-                        if total > _MAX_AUDIO_BYTES:
-                            logger.warning(
-                                "Audio stream exceeded size limit, skipping: %s", audio_url
-                            )
+                if not await _resolve_is_public_host(parsed.hostname):
+                    logger.warning(
+                        "Refusing audio URL — host resolves to non-public address: %s",
+                        current_url,
+                    )
+                    return None
+                async with client.stream("GET", current_url) as resp:
+                    if resp.is_redirect:
+                        location = resp.headers.get("location", "")
+                        if not location:
                             return None
-                        tmp.write(chunk)
+                        current_url = urljoin(current_url, location)
+                        continue
+                    resp.raise_for_status()
+                    content_length = int(resp.headers.get("content-length", 0))
+                    if content_length and content_length > _MAX_AUDIO_BYTES:
+                        logger.warning(
+                            "Audio file too large (%d MB), skipping: %s",
+                            content_length // (1024 * 1024),
+                            current_url,
+                        )
+                        return None
+
+                    suffix = Path(current_url.split("?")[0]).suffix.lower() or ".mp3"
+                    served = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                    mime = served if served.startswith("audio/") else _AUDIO_MIME.get(suffix, mime)
+                    # delete=False so the file can be re-opened for upload; the outer
+                    # finally block guarantees cleanup on every exit path.
+                    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                        tmp_path = tmp.name
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            total += len(chunk)
+                            if total > _MAX_AUDIO_BYTES:
+                                logger.warning(
+                                    "Audio stream exceeded size limit, skipping: %s", current_url
+                                )
+                                return None
+                            tmp.write(chunk)
+                    break
+            else:
+                logger.warning("Audio download exceeded max redirects: %s", audio_url)
+                return None
 
         if not tmp_path:
             return None
@@ -325,6 +355,24 @@ def _get_audio_enclosure(entry: dict) -> str | None:
         url = enc.get("href", "") or enc.get("url", "")
         if mime.startswith("audio/") and url:
             return url
+    return None
+
+
+def _extract_reddit_external_url(raw_html: str) -> str | None:
+    """Extract the linked external article URL from a Reddit RSS item's HTML body."""
+    if not raw_html or "[link]" not in raw_html:
+        return None
+    soup = BeautifulSoup(raw_html, "lxml")
+    for anchor in soup.find_all("a", href=True):
+        if anchor.get_text(strip=True) == "[link]":
+            href = str(anchor["href"]).strip()
+            host = (urlparse(href).hostname or "").lower()
+            if (
+                href.startswith(("http://", "https://"))
+                and host != "reddit.com"
+                and not host.endswith(".reddit.com")
+            ):
+                return href
     return None
 
 
@@ -358,13 +406,25 @@ async def _extract_feed_items(
 
         title = clean_title(entry.get("title", ""))
         full_content = entry.get("content") or []
-        summary = (
+        raw_summary = (
             (full_content[0].get("value", "") if full_content else "")
             or entry.get("summary", "")
             or entry.get("description", "")
         )
         link = entry.get("link", "")
 
+        external_url: str | None = None
+        discussion_url: str | None = None
+        link_host = (urlparse(link).hostname or "").lower()
+        if link_host == "reddit.com" or link_host.endswith(".reddit.com"):
+            external_url = await asyncio.to_thread(_extract_reddit_external_url, raw_summary)
+            if external_url:
+                discussion_url = link
+        comments = str(entry.get("comments") or "").strip()
+        if not discussion_url and comments.startswith(("http://", "https://")) and comments != link:
+            discussion_url = comments
+
+        summary = raw_summary
         if summary:
             # Full-content entries can be large HTML; parse off the event loop.
             summary = await asyncio.to_thread(_strip_html, summary)
@@ -376,16 +436,19 @@ async def _extract_feed_items(
         if not link:
             logger.warning("Feed entry has no link: %r", title)
 
-        items.append(
-            {
-                "title": title,
-                "link": link,
-                "summary": summary[:max_chars],
-                "published_ts": published_ts,
-                "guid": entry.get("id", ""),
-                "audio_url": audio_url,
-            }
-        )
+        record: dict = {
+            "title": title,
+            "link": link,
+            "summary": summary[:max_chars],
+            "published_ts": published_ts,
+            "guid": entry.get("id", ""),
+            "audio_url": audio_url,
+        }
+        if external_url:
+            record["external_url"] = external_url
+        if discussion_url:
+            record["discussion_url"] = discussion_url
+        items.append(record)
 
     return items
 
@@ -417,6 +480,49 @@ def _is_soft_404(soup: BeautifulSoup) -> bool:
     return False
 
 
+_BOILERPLATE_RE = re.compile(
+    r"\b(?:cookie|consent|newsletter|subscribe|paywall|related|recommended|share|social|sidebar|promo|advert|ad-slot|banner|comments|author-bio)\b",
+    re.I,
+)
+
+
+def _holds_content(tag) -> bool:
+    """True for elements that are (or wrap) the article, so class-name matching
+    never removes it. WordPress puts post tags on the article itself
+    (``tag-social-engineering``) and many themes use ``entry-content
+    share-enabled``, so a boilerplate word in a class proves nothing alone."""
+    if tag.name in ("html", "body", "article", "main") or tag.get("role") == "main":
+        return True
+    if tag.find(["article", "main"]) is not None or tag.find(role="main"):
+        return True
+    substantive = 0
+    for paragraph in tag.find_all("p"):
+        if len(paragraph.get_text(strip=True)) >= 80:
+            substantive += 1
+            if substantive >= 3:
+                return True
+    return False
+
+
+def _container_text(tag) -> str:
+    paragraphs = tag.find_all("p")
+    if paragraphs:
+        long_ps = [p.get_text(separator=" ", strip=True) for p in paragraphs]
+        substantive = [p for p in long_ps if len(p) >= 25]
+        chosen = substantive or long_ps
+        return " ".join(chosen)
+    return tag.get_text(separator=" ")
+
+
+def _score_container(tag) -> float:
+    text = _WHITESPACE_RE.sub(" ", _container_text(tag)).strip()
+    if not text:
+        return 0.0
+    link_chars = sum(len(a.get_text(strip=True)) for a in tag.find_all("a"))
+    link_ratio = min(0.95, link_chars / max(1, len(text)))
+    return len(text) * (1.0 - link_ratio)
+
+
 def _extract_web_content(html: str, max_chars: int) -> tuple[str, str]:
     """Extract readable text from an HTML page. Returns (content, page_title)."""
     soup = BeautifulSoup(html, "lxml")
@@ -431,29 +537,45 @@ def _extract_web_content(html: str, max_chars: int) -> tuple[str, str]:
         raw = _WHITESPACE_RE.sub(" ", title_tag.get_text()).strip()
         page_title = re.split(r"\s*\|\s*", raw)[0].strip()
 
-    # Remove script/style elements
-    for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+    # Remove non-content / boilerplate elements
+    for tag in soup(
+        ["script", "style", "noscript", "svg", "form", "iframe", "nav", "footer", "header", "aside"]
+    ):
         tag.decompose()
+    for tag in list(soup.find_all(True)):
+        if getattr(tag, "attrs", None) is None:
+            continue
+        attrs_text = " ".join(
+            [
+                str(tag.get("id") or ""),
+                " ".join(tag.get("class") or [])
+                if isinstance(tag.get("class"), list)
+                else str(tag.get("class") or ""),
+                str(tag.get("role") or ""),
+            ]
+        )
+        if _BOILERPLATE_RE.search(attrs_text) and not _holds_content(tag):
+            tag.decompose()
 
-    # Try to find main content area
-    content_tag = (
-        soup.find("article")
-        or soup.find("main")
-        or soup.find(id="content")
-        or soup.find(class_="content")
-        or soup.find("body")
-    )
+    candidates = [
+        el
+        for el in (
+            soup.find("article"),
+            soup.find("main"),
+            soup.find(role="main"),
+            soup.find(id="content"),
+            soup.find(class_="content"),
+            soup.find("body"),
+        )
+        if el is not None
+    ]
+    # Also score top div/section blocks with multiple paragraphs for sites without <article>/<main>
+    for el in soup.find_all(["div", "section"], limit=30):
+        if el not in candidates and len(el.find_all("p", recursive=False)) >= 2:
+            candidates.append(el)
 
-    if content_tag:
-        # Extract paragraphs
-        paragraphs = content_tag.find_all("p")
-        if paragraphs:
-            text = " ".join(p.get_text(separator=" ") for p in paragraphs)
-        else:
-            text = content_tag.get_text(separator=" ")
-    else:
-        text = soup.get_text(separator=" ")
-
+    content_tag = max(candidates, key=_score_container) if candidates else None
+    text = _container_text(content_tag) if content_tag else soup.get_text(separator=" ")
     text = _WHITESPACE_RE.sub(" ", text).strip()
     return text[:max_chars], page_title
 
@@ -550,15 +672,31 @@ def _extract_json_feed_items(raw: str, lookback_seconds: int | None = None) -> l
     return items
 
 
-async def _fetch_raw(url: str, timeout: int) -> tuple[str, str, str] | None:
-    """Fetch *url* and return (raw_content, content_type, final_url), or None on failure."""
+async def _fetch_raw_conditional(
+    url: str,
+    timeout: int,
+    etag: str | None = None,
+    last_modified: str | None = None,
+) -> tuple[str, str, str, str | None, str | None, bool] | None:
+    """Fetch *url* with optional ETag/Last-Modified validators.
+
+    Returns ``(text, content_type, final_url, etag, last_modified, not_modified)``
+    or ``None`` on failure.
+    """
+    headers = {"User-Agent": _user_agent(url)}
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
     try:
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            follow_redirects=True,
-            headers={"User-Agent": _user_agent(url)},
-        ) as client:
-            async with client.stream("GET", url) as resp:
+        async with _http_client(timeout) as client:
+            async with client.stream(
+                "GET", url, headers=headers, timeout=timeout, follow_redirects=True
+            ) as resp:
+                resp_etag = resp.headers.get("etag") or etag
+                resp_lm = resp.headers.get("last-modified") or last_modified
+                if resp.status_code == 304:
+                    return "", "", str(resp.url), resp_etag, resp_lm, True
                 resp.raise_for_status()
                 chunks = bytearray()
                 async for chunk in resp.aiter_bytes():
@@ -569,6 +707,9 @@ async def _fetch_raw(url: str, timeout: int) -> tuple[str, str, str] | None:
                     chunks.decode(resp.encoding or "utf-8", errors="replace"),
                     resp.headers.get("content-type", ""),
                     str(resp.url),
+                    resp_etag,
+                    resp_lm,
+                    False,
                 )
     except httpx.TimeoutException:
         logger.warning("Timeout fetching %s", url)
@@ -577,3 +718,11 @@ async def _fetch_raw(url: str, timeout: int) -> tuple[str, str, str] | None:
     except Exception as exc:
         logger.warning("Error fetching %s: %s", url, exc)
     return None
+
+
+async def _fetch_raw(url: str, timeout: int) -> tuple[str, str, str] | None:
+    """Fetch *url* and return (raw_content, content_type, final_url), or None on failure."""
+    result = await _fetch_raw_conditional(url, timeout)
+    if result is None:
+        return None
+    return result[0], result[1], result[2]

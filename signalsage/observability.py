@@ -89,7 +89,7 @@ class HealthServer:
             code = 200 if self.ready else 503
             body = {"status": "ready" if self.ready else "starting"}
         elif path == "/metrics":
-            body = self.status()
+            body = await asyncio.to_thread(self.status)
         else:
             code, body = 404, {"error": "not found"}
         encoded = json.dumps(body, default=str).encode()

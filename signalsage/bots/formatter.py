@@ -223,11 +223,21 @@ def format_slack_message(
 
 # Topic icon map — falls back to 📰
 _TOPIC_ICON: dict[str, str] = {
+    "ai & ml news": "🤖",
     "cybersecurity news": "🔐",
-    "vulnerability alerts": "🚨",
-    "threat intelligence": "🕵️",
+    "general news": "🌏",
+    "government advisories": "🏛️",
+    "ham radio": "📻",
     "hf amateur radio": "📻",
+    "security community": "💬",
     "cybersecurity community": "💬",
+    "seq weather": "⛈️",
+    "solar": "☀️",
+    "technology": "💻",
+    "threat intelligence": "🕵️",
+    "threat research": "🔬",
+    "vulnerability alerts": "🚨",
+    "world news": "🌍",
 }
 
 _DIGEST_COLOUR = "#3b82f6"  # blue — distinct from IOC red/green
@@ -592,7 +602,7 @@ def _combined_digest_slack(topic_name: str, summary: str, meta: dict) -> list[di
     items, more = combined_digest_parts(summary)
     items = items[:20]
     more = [item for item in more[:15] if item.get("headline")]
-    icon = "🚨" if meta.get("bare") else _topic_icon(topic_name)
+    icon = str(meta.get("icon") or "") or ("🚨" if meta.get("bare") else _topic_icon(topic_name))
     count = len(items)
     stories = f"{count} stor{'y' if count == 1 else 'ies'}"
     if more:
@@ -606,17 +616,30 @@ def _combined_digest_slack(topic_name: str, summary: str, meta: dict) -> list[di
         },
     ]
     # A one-story post (post_mode: individual) needs no story count.
-    if not meta.get("single") or more:
+    single = bool(meta.get("single"))
+    if not single or more:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": stories}]})
     for index, item in enumerate(items):
         title = _escape_mrkdwn(str(item.get("headline", ""))[:160])
         url = canonical_url(str(item.get("url", "")))
+        discussion = canonical_url(str(item.get("discussion_url", "")))
         heading = f"<{url}|{title}>" if url else title
         number = (
-            f":{NUMBER_SHORTCODES[index]}:" if index < len(NUMBER_SHORTCODES) else f"{index + 1}."
+            ""
+            if single
+            else (
+                f":{NUMBER_SHORTCODES[index]}: "
+                if index < len(NUMBER_SHORTCODES)
+                else f"{index + 1}. "
+            )
         )
         source = _source_label(url)
-        line = f"{number} *{heading}*" + (f"  ·  _{_escape_mrkdwn(source)}_" if source else "")
+        others = [str(s) for s in (item.get("other_sources") or []) if s]
+        line = f"{number}*{heading}*" + (f"  ·  _{_escape_mrkdwn(source)}_" if source else "")
+        if others:
+            line += f"  ·  _+{len(others)} more_"
+        if discussion and discussion != url:
+            line += f"  ·  <{discussion}|comments>"
         story = _escape_mrkdwn(str(item.get("summary", ""))[:400])
         # A divider before each story marks where one ends and the next begins.
         blocks.append({"type": "divider"})
@@ -644,11 +667,24 @@ def _combined_digest_slack(topic_name: str, summary: str, meta: dict) -> list[di
                 "text": {"type": "mrkdwn", "text": ("*Also:*\n" + "\n\n".join(lines))[:2900]},
             }
         )
-    hint = vote_hint(len(items), [f":{name}:" for name in NUMBER_SHORTCODES])
+    for image_url in (meta.get("images") or [])[:2]:
+        if len(blocks) >= 48:
+            break
+        if safe_image := canonical_url(str(image_url)):
+            blocks.append(
+                {
+                    "type": "image",
+                    "image_url": safe_image,
+                    "alt_text": f"{topic_name} chart"[:200],
+                }
+            )
+    hint = (
+        "React :+1: / :-1: to rate this story"
+        if single and items
+        else vote_hint(len(items), [f":{name}:" for name in NUMBER_SHORTCODES])
+    )
     if hint:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": hint}]})
-    # No image blocks: they load after the text and push the post around while
-    # the reader is finding their place.
     # ``text`` is the phone notification, so lead with the top headline rather
     # than just a story count.
     alert = f"{icon} {topic_name}"

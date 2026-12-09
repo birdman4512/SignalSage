@@ -259,3 +259,21 @@ async def test_embed_pacing_keeps_a_rolling_minute_under_the_limit(monkeypatch):
     assert slept and clock[0] >= 1060
     await llm._wait_embed_turn(20)  # 50 + 20 in the window: no wait
     assert len(slept) == 1
+
+
+@respx.mock
+async def test_fallback_model_used_and_quota_cooldown_cached():
+    primary = respx.post(URL).mock(
+        return_value=httpx.Response(429, json={"error": {"message": "daily quota", "details": []}})
+    )
+    fallback_url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/fallback-model:generateContent"
+    )
+    fallback = respx.post(fallback_url).mock(return_value=_ok("from fallback"))
+
+    llm = _llm(fallback_models=["fallback-model"])
+    assert await llm.complete("s", "u") == "from fallback"
+    # Second call skips primary directly because it is in cooldown
+    assert await llm.complete("s", "u") == "from fallback"
+    assert primary.call_count == 1
+    assert fallback.call_count == 2

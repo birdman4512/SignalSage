@@ -185,7 +185,7 @@ sources:
   # ── SEQ Weather Alerts ──────────────────────────────────────────
   - name: "BoM Queensland Warnings"
     url: "http://www.bom.gov.au/fwo/IDZ00056.warnings_qld.xml"
-    topics: ["SEQ Weather Alerts", "World News"]
+    topics: ["SEQ Weather Alerts"]
     share: false
 
   # ── Solar & Propagation ─────────────────────────────────────────

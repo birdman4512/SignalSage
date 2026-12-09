@@ -15,6 +15,8 @@ from .fetcher import (
     _extract_page_links,
     _extract_web_content,
     _fetch_raw,
+    _fetch_raw_conditional,
+    _http_client,
     _is_feed_url,
     _resolve_is_public_host,
     _user_agent,
@@ -94,7 +96,21 @@ async def collect_source(source: dict) -> tuple[list[dict], str | None]:
 
 async def _collect_source(source: dict) -> tuple[list[dict], str | None]:
     url = source["url"]
-    response = await _fetch_raw(url, 20)
+    validators = source.get("_validators")
+    response: tuple[str, str, str] | None
+    if isinstance(validators, dict):
+        cond = await _fetch_raw_conditional(
+            url, 20, etag=validators.get("etag"), last_modified=validators.get("last_modified")
+        )
+        if cond is None:
+            return [], "Source download failed"
+        raw, content_type, final_url, new_etag, new_lm, not_modified = cond
+        validators.update(etag=new_etag, last_modified=new_lm, not_modified=not_modified)
+        if not_modified:
+            return [], None
+        response = (raw, content_type, final_url)
+    else:
+        response = await _fetch_raw(url, 20)
     if response is None:
         return [], "Source download failed"
     raw, content_type, final_url = response
@@ -143,7 +159,7 @@ async def _collect_source(source: dict) -> tuple[list[dict], str | None]:
 
 async def fetch_article_text(url: str, max_chars: int = 6000) -> str | None:
     """Fetch only shortlisted public articles; validate every redirect and bound download size."""
-    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+    async with _http_client(20) as client:
         for _ in range(4):
             parsed = urlparse(url)
             if (
@@ -154,7 +170,11 @@ async def fetch_article_text(url: str, max_chars: int = 6000) -> str | None:
                 return None
             try:
                 async with client.stream(
-                    "GET", url, headers={"User-Agent": _user_agent(url)}
+                    "GET",
+                    url,
+                    headers={"User-Agent": _user_agent(url)},
+                    timeout=20,
+                    follow_redirects=False,
                 ) as response:
                     if response.is_redirect:
                         url = urljoin(url, response.headers.get("location", ""))

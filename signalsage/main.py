@@ -68,9 +68,12 @@ async def main() -> None:
     # LLM + Digest Summarizer                                             #
     # ------------------------------------------------------------------ #
     digest_cfg = cfg.get("digest", {})
+    from signalsage.digest import fetcher as digest_fetcher
+
+    digest_fetcher.set_http_client(shared_http_client)
     summarizer = None
     try:
-        llm = build_llm(digest_cfg)
+        llm = build_llm(digest_cfg, http_client=shared_http_client)
     except Exception as exc:
         logger.error("Failed to initialize the Gemini LLM: %s", exc)
         llm = None
@@ -144,12 +147,12 @@ async def main() -> None:
     # ------------------------------------------------------------------ #
     # Scheduler                                                            #
     # ------------------------------------------------------------------ #
-    if summarizer and notifiers:
+    if (watchlist.get("topics") or []) and notifiers:
         from signalsage.scheduler import DigestScheduler
 
         # Shortlisted podcast episodes are transcribed by Gemini (audio input).
         transcriber = None
-        if digest_cfg.get("transcribe_podcasts", True):
+        if summarizer and digest_cfg.get("transcribe_podcasts", True):
             transcriber = getattr(summarizer.llm, "transcribe", None)
         logger.info("Podcast transcription %s", "enabled (Gemini)" if transcriber else "disabled")
 
@@ -176,23 +179,25 @@ async def main() -> None:
                 slack_bot.scheduler = scheduler
             if discord_bot is not None:
                 discord_bot.scheduler = scheduler
+            if not summarizer:
+                logger.info("Digest scheduler collecting feeds only — no LLM configured")
         except Exception as exc:
             logger.error("Failed to start digest scheduler: %s", exc)
-    elif not summarizer:
-        logger.info("Digest scheduler not started — no LLM configured")
     elif not notifiers:
         logger.info("Digest scheduler not started — no notifiers available")
 
     # ------------------------------------------------------------------ #
     # Run                                                                  #
     # ------------------------------------------------------------------ #
-    health = HealthServer(
-        lambda: (
-            scheduler.pipeline.store.status()
-            if scheduler is not None and hasattr(scheduler, "pipeline")
-            else {"components": len(tasks)}
-        )
-    )
+    def _metrics() -> dict:
+        if scheduler is not None and hasattr(scheduler, "pipeline"):
+            status = scheduler.pipeline.store.status()
+            status["budget_ai_used_24h"] = scheduler.pipeline._route_budget.used()
+            status["budget_embed_used_24h"] = scheduler.pipeline._embed_budget.used()
+            return status
+        return {"components": len(tasks)}
+
+    health = HealthServer(_metrics)
     health_port = int(os.getenv("HEALTH_PORT", "8080"))
     await health.start(port=health_port)
     health.ready = True
@@ -208,6 +213,7 @@ async def main() -> None:
         await health.close()
         if scheduler:
             scheduler.shutdown()
+        digest_fetcher.set_http_client(None)
         await shared_http_client.aclose()
         logger.info("SignalSage shutting down")
 

@@ -1,0 +1,54 @@
+"""Near-duplicate rules: merge syndicated copies, keep distinct stories and follow-ups apart."""
+
+from signalsage.digest.ranking import similar_story
+
+
+def _story(title: str, slug: str, summary: str = "") -> dict:
+    return {"title": title, "link": f"https://x.test/{slug}", "summary": summary}
+
+
+def test_same_cve_same_news_merges():
+    assert similar_story(
+        _story("CVE-2026-1234 Foo flaw", "a"), _story("Foo bug CVE-2026-1234 details", "b")
+    )
+
+
+def test_different_cves_never_merge_even_with_identical_vectors():
+    vec = [1.0, 0.0, 0.0]
+    assert not similar_story(
+        _story("Chrome fixes CVE-2026-1111", "a"),
+        _story("Chrome fixes CVE-2026-2222", "b"),
+        vec,
+        vec,
+    )
+
+
+def test_follow_up_with_new_development_stays_separate():
+    assert not similar_story(
+        _story("CVE-2026-1234 disclosed in Foo", "a"),
+        _story("CVE-2026-1234 now actively exploited in Foo", "b"),
+    )
+    assert not similar_story(
+        _story("CVE-2026-9999 patched", "a"),
+        _story("CVE-2026-9999 exploited in the wild", "b"),
+    )
+
+
+def test_embedding_match_without_shared_headline_does_not_merge():
+    vec = [1.0, 0.0, 0.0]
+    assert not similar_story(
+        _story("Hospital network hit by hackers", "a"),
+        _story("Woolworths confirms customer data breach", "b"),
+        vec,
+        vec,
+    )
+
+
+def test_embedding_match_with_shared_headline_merges():
+    vec = [1.0, 0.0, 0.0]
+    assert similar_story(
+        _story("Clayton council confirms cyber attack on systems", "a"),
+        _story("Cyber attack hits Clayton council systems", "b"),
+        vec,
+        vec,
+    )

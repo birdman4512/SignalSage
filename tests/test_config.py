@@ -190,3 +190,13 @@ def test_post_mode_must_be_known():
     validate_digests({"topics": [topic]})
     with pytest.raises(ConfigError, match="post_mode"):
         validate_digests({"topics": [{**topic, "post_mode": "threaded"}]})
+
+
+def test_digest_channel_accepts_platform_mapping():
+    from signalsage.config import ConfigError, validate_config, validate_digests
+
+    topic = {"name": "T", "sources": [], "digest_channel": {"slack": "#news", "discord": 12345}}
+    validate_digests({"topics": [topic]})
+    validate_config({"digest": {"urgent": {"channel": {"slack": "#gen", "discord": 999}}}})
+    with pytest.raises(ConfigError, match="unknown platform"):
+        validate_digests({"topics": [{**topic, "digest_channel": {"teams": "x"}}]})

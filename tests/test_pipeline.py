@@ -401,10 +401,23 @@ def test_number_reaction_rates_that_story_in_a_combined_post(tmp_path):
 def test_pruning_preserves_pending_articles(tmp_path):
     pipeline, _ = make_pipeline(tmp_path)
     ingest(pipeline)
+    article = pipeline.store.candidates(TOPIC["name"], "x")[0]
+    pipeline.store.enqueue(
+        "slack:C123", TOPIC["name"], {"channel": "C123", "summary": "{}", "meta": {}}, [article]
+    )
     with pipeline.store.connect() as db:
         db.execute("UPDATE articles SET collected=0")
     pipeline.store.prune(7)
     assert pipeline.store.status()["articles"] == 1
+
+
+def test_pruning_removes_stale_discovered_articles(tmp_path):
+    pipeline, _ = make_pipeline(tmp_path)
+    ingest(pipeline)
+    with pipeline.store.connect() as db:
+        db.execute("UPDATE articles SET collected=0")
+    pipeline.store.prune(7)
+    assert pipeline.store.status()["articles"] == 0
 
 
 def test_acknowledgement_survives_restart(tmp_path):
@@ -602,3 +615,183 @@ def test_profile_ranks_but_never_empties_a_keywordless_topic():
     assert score_article(match, profile, [], [], open_topic=True)[0] > 3.0
     # A topic with its own keywords still requires a match.
     assert score_article(plain, profile, ["CVE"], [])[0] == 0
+
+
+async def test_voting_does_not_invalidate_cached_rejections(tmp_path):
+    pipeline, _ = make_pipeline(tmp_path)
+    pipeline.profile = {"geography": ["Linux"]}  # score 2.0 < 2.5 -> goes to judge_relevance
+    pipeline.summarizer.judge_relevance = AsyncMock(return_value=(False, "Off topic"))
+    ingest(
+        pipeline,
+        {
+            "title": "Minor Linux update",
+            "summary": "Nothing urgent.",
+            "link": "https://source.test/linux",
+            "published_ts": None,
+        },
+    )
+    ingest(
+        pipeline,
+        {**ARTICLE, "title": "CVE-2026-1234 urgent patch", "link": "https://source.test/r2"},
+    )
+    await pipeline.publish(TOPIC, 5)
+    first_calls = pipeline.summarizer.judge_relevance.await_count
+    assert first_calls == 1
+    # Vote on delivered story r2 -> must NOT re-judge rejected story
+    delivered_id = pipeline.store.latest_topic_story(TOPIC["name"], 1)
+    assert delivered_id is not None
+    pipeline.store.record_feedback(delivered_id, "user", True)
+    await pipeline.publish(TOPIC, 5)
+    assert pipeline.summarizer.judge_relevance.await_count == first_calls
+
+
+async def test_semantic_feedback_and_subreddit_weights(tmp_path):
+    from signalsage.digest.ranking import (
+        score_article,
+        semantic_feedback_bonus,
+        source_feedback_key,
+    )
+
+    assert source_feedback_key("https://www.reddit.com/r/LocalLLaMA/comments/abc/hi/") == (
+        "reddit.com/r/localllama"
+    )
+    assert source_feedback_key("https://krebsonsecurity.com/2026/01/post/") == "krebsonsecurity.com"
+
+    # Typical story-to-story similarity (~0.80) earns nothing.
+    assert semantic_feedback_bonus([1.0, 0.0, 0.0], [[0.8, 0.6, 0.0]], []) == (0.0, None)
+    bonus, reason = semantic_feedback_bonus([1.0, 0.0, 0.0], [[0.94, 0.341, 0.0]], [])
+    assert bonus == 1.5 and reason is not None
+    score, reasons, veto = score_article(
+        {"title": "Unmatched headline", "summary": "No keywords"},
+        {},
+        ["CVE"],
+        [],
+        semantic_bonus=bonus,
+        semantic_reason=reason,
+    )
+    assert not veto and score == bonus and reason in reasons
+
+
+async def test_cross_source_cve_and_embedding_clustering_with_diversity_cap(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.summarizer.embedding_key = "fake/3"
+    pipeline.settings["headline_count"] = 0
+    pipeline.settings["max_per_source"] = 1
+
+    src_a = {"name": "Outlet A", "url": "https://a.test/feed"}
+    src_b = {"name": "Outlet B", "url": "https://b.test/feed"}
+    src_c = {"name": "Outlet C", "url": "https://c.test/feed"}
+    pipeline.store.ingest(
+        TOPIC["name"],
+        src_a,
+        [
+            {
+                "title": "CVE-2026-9999 zero-day in RouterOS",
+                "summary": "Details A.",
+                "link": "https://a.test/1",
+                "published_ts": None,
+            },
+            {
+                "title": "CVE-2026-1111 bug in Tool",
+                "summary": "Bug 1.",
+                "link": "https://a.test/2",
+                "published_ts": None,
+            },
+            {
+                "title": "CVE-2026-2222 bug in App",
+                "summary": "Bug 2.",
+                "link": "https://a.test/3",
+                "published_ts": None,
+            },
+        ],
+    )
+    pipeline.store.ingest(
+        TOPIC["name"],
+        src_b,
+        [
+            {
+                "title": "Attackers exploit CVE-2026-9999 flaw",
+                "summary": "Completely different phrasing B.",
+                "link": "https://b.test/1",
+                "published_ts": None,
+            },
+        ],
+    )
+    pipeline.store.ingest(
+        TOPIC["name"],
+        src_c,
+        [
+            {
+                "title": "CVE-2026-3333 advisory",
+                "summary": "Advisory C.",
+                "link": "https://c.test/1",
+                "published_ts": None,
+            },
+        ],
+    )
+    await pipeline.publish(TOPIC, 3)
+    items = dest.messages[0][1]["items"]
+    assert len(items) == 3
+    # CVE-2026-9999 collapsed across Outlet A and Outlet B, carrying other_sources
+    cve9999 = [i for i in items if "9999" in i["headline"]]
+    assert len(cve9999) == 1
+    assert cve9999[0]["other_sources"] == ["Outlet B"] or cve9999[0]["other_sources"] == [
+        "Outlet A"
+    ]
+    # Outlet C should be included before Outlet A's extra stories due to max_per_source=1
+    assert any("3333" in i["headline"] for i in items)
+
+
+async def test_call_budget_persists_across_restarts(tmp_path):
+    store = ArticleStore(str(tmp_path))
+    keywords = WatchKeywords(str(tmp_path))
+    settings = {"fetch_article_text": False, "routing": {"max_ai_calls_per_day": 5}}
+    pipeline = DigestPipeline(
+        SimpleNamespace(cache_key="k"), [], store, keywords, settings=settings
+    )
+    pipeline._route_budget.spend(2)
+    assert pipeline._route_budget.available() == 3
+
+    restarted = DigestPipeline(
+        SimpleNamespace(cache_key="k"), [], ArticleStore(str(tmp_path)), keywords, settings=settings
+    )
+    assert restarted._route_budget.used() == 2
+    assert restarted._route_budget.available() == 3
+
+
+async def test_conditional_get_304_keeps_checkpoint_without_reingest(tmp_path, monkeypatch):
+    pipeline, _ = make_pipeline(tmp_path)
+
+    async def fake_cond(url, timeout, etag=None, last_modified=None):
+        if etag == '"v1"':
+            return "", "", url, '"v1"', None, True
+        return (
+            '<rss version="2.0"><channel><item><title>CVE-2026-1</title>'
+            "<link>https://source.test/1</link><description>Body</description>"
+            "</item></channel></rss>",
+            "application/rss+xml",
+            url,
+            '"v1"',
+            "Wed, 09 Dec 2026 00:00:00 GMT",
+            False,
+        )
+
+    monkeypatch.setattr("signalsage.digest.collection._fetch_raw_conditional", fake_cond)
+    assert await pipeline.collect(TOPIC) == 1
+    assert pipeline.store.source_validators(TOPIC["name"], SOURCE["url"])["etag"] == '"v1"'
+    # Second poll returns 304 Not Modified -> 0 added, no error
+    assert await pipeline.collect(TOPIC) == 0
+    assert pipeline.store.status()["source_errors"] == 0
+
+
+async def test_scheduler_collects_when_summarizer_is_none(tmp_path):
+    from signalsage.scheduler import DigestScheduler
+
+    scheduler = DigestScheduler(None, {"topics": [TOPIC]}, [], data_dir=str(tmp_path))
+    scheduler.pipeline.collect = AsyncMock(return_value=1)
+    await scheduler._collect_all()
+    scheduler.pipeline.collect.assert_awaited_once()
+    progress = AsyncMock()
+    await scheduler._run_topic(TOPIC, progress=progress)
+    progress.assert_awaited_once()
+    assert "no LLM configured" in progress.call_args.args[0]

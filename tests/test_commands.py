@@ -418,3 +418,52 @@ async def test_osint_domain_normalises_https_input():
         ["domain", "https://evil.com/path?q=1"], processor, reply, platform=Platform.DISCORD
     )
     assert captured[0].value == "evil.com"
+
+
+async def test_digest_sources_routing_and_story_feedback_commands(tmp_path):
+    from signalsage.digest.store import ArticleStore
+
+    store = ArticleStore(str(tmp_path))
+    src = {"name": "Feed", "url": "https://example.com/feed.xml"}
+    store.ingest(
+        "Cybersecurity News",
+        src,
+        [
+            {
+                "title": "Story A",
+                "summary": "S",
+                "link": "https://example.com/a",
+                "published_ts": None,
+            }
+        ],
+    )
+    art_id = store.candidates("Cybersecurity News", "p")[0]["id"]
+    store.enqueue(
+        "slack:C1",
+        "Cybersecurity News",
+        {"channel": "C1", "summary": "{}", "meta": {"articles": [art_id]}},
+        [{"id": art_id}],
+    )
+    store.route(
+        art_id,
+        [("Technology", "AI: tech")],
+        "shadow",
+        {"shadow": [("Technology", "AI")], "embedding": {"routed": [["Technology", 0.05]]}},
+    )
+
+    scheduler = MagicMock()
+    scheduler.store = store
+    scheduler.find_watch_topic.return_value = {"name": "Cybersecurity News"}
+
+    reply = AsyncMock()
+    await handle_digest_command(["sources"], scheduler, reply)
+    assert "1/1 healthy" in reply.call_args[0][0]
+
+    reply.reset_mock()
+    await handle_digest_command(["routing", "7"], scheduler, reply)
+    assert "Embedding vs AI agreement: 1/1" in reply.call_args[0][0]
+
+    reply.reset_mock()
+    await handle_digest_command(["less", "cyber", "1"], scheduler, reply, actor="U99")
+    assert "Feedback saved" in reply.call_args[0][0]
+    assert store.feedback_weights() == {"example.com": -0.25}

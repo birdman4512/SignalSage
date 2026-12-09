@@ -53,6 +53,8 @@ def validate_config(config: dict) -> dict:
     for key in ("timeout", "cache_ttl", "max_iocs_per_message"):
         if key in intel:
             _positive_number(intel[key], f"intel.{key}")
+    if "auto_enrich" in intel and not isinstance(intel["auto_enrich"], bool):
+        raise ConfigError("intel.auto_enrich must be true or false")
 
     digest = config.get("digest", {}) or {}
     if digest:
@@ -76,6 +78,14 @@ def validate_config(config: dict) -> dict:
         ):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}")
+        if "max_per_source" in digest:
+            _positive_number(digest["max_per_source"], "digest.max_per_source", allow_zero=True)
+        if "gemini_fallback_models" in digest:
+            fallbacks = digest["gemini_fallback_models"]
+            if not isinstance(fallbacks, list) or not all(
+                isinstance(m, str) and m.strip() for m in fallbacks
+            ):
+                raise ConfigError("digest.gemini_fallback_models must be a list of model names")
         _post_mode(digest.get("post_mode"), "digest.post_mode")
         routing = digest.get("routing")
         if routing is not None and routing is not False:
@@ -111,13 +121,47 @@ def validate_config(config: dict) -> dict:
         if urgent:
             if not isinstance(urgent, dict):
                 raise ConfigError("digest.urgent must be a mapping")
-            if not str(urgent.get("channel") or "").strip():
-                raise ConfigError("digest.urgent.channel is required")
+            _validate_digest_channel(urgent.get("channel"), "digest.urgent.channel", required=True)
             if "max_per_day" in urgent:
                 _positive_number(urgent["max_per_day"], "digest.urgent.max_per_day")
             if not isinstance(urgent.get("alert_keywords") or [], list):
                 raise ConfigError("digest.urgent.alert_keywords must be a list")
     return config
+
+
+def _validate_digest_channel(value: Any, path: str, *, required: bool = False) -> None:
+    if value is None:
+        if required:
+            raise ConfigError(f"{path} is required")
+        return
+    if isinstance(value, dict):
+        unknown = set(value) - {"slack", "discord"}
+        if unknown:
+            raise ConfigError(f"{path} has unknown platform keys: {', '.join(sorted(unknown))}")
+        valid_entries = 0
+        if "slack" in value and value["slack"] is not None:
+            if not isinstance(value["slack"], str) or not value["slack"].strip():
+                raise ConfigError(f"{path}.slack must be a non-empty string")
+            valid_entries += 1
+        if "discord" in value and value["discord"] is not None:
+            d = value["discord"]
+            if isinstance(d, bool) or not (
+                (isinstance(d, int) and d > 0)
+                or (isinstance(d, str) and d.strip().isdigit() and int(d) > 0)
+            ):
+                raise ConfigError(f"{path}.discord must be a positive channel ID")
+            valid_entries += 1
+        if required and valid_entries == 0:
+            raise ConfigError(f"{path} must define at least one platform channel")
+        return
+    if isinstance(value, bool):
+        raise ConfigError(f"{path} must be a channel name, ID, or platform mapping")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ConfigError(f"{path} must be a positive channel ID")
+        return
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{path} is required" if required else f"{path} must not be empty")
 
 
 POST_MODES = ("combined", "individual")
@@ -160,6 +204,8 @@ def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
                         f"{path}.sources[{source_index}].link_pattern is invalid: {exc}"
                     ) from exc
         _post_mode(topic.get("post_mode"), f"{path}.post_mode")
+        if "digest_channel" in topic:
+            _validate_digest_channel(topic.get("digest_channel"), f"{path}.digest_channel")
         description = topic.get("description")
         if description is not None and not isinstance(description, str):
             raise ConfigError(f"{path}.description must be text")

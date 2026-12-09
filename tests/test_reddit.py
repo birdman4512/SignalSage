@@ -69,6 +69,8 @@ async def test_api_listing_becomes_items_with_rss_style_links():
             "summary": "New RCE in widget\nLinked article: https://blog.example.com/rce",
             "published_ts": 1_790_000_000.0,
             "guid": "t3_abc",
+            "external_url": "https://blog.example.com/rce",
+            "discussion_url": "https://www.reddit.com/r/netsec/comments/abc/new_rce/",
         }
     ]
     request = listing.calls.last.request

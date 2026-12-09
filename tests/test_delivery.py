@@ -189,3 +189,54 @@ async def test_number_reaction_on_slack_is_story_feedback():
     }
     await handlers["reaction_added"](event, {"bot_user_id": "B1"})
     assert calls == [(("slack", "C9:5", "U1", True), {"removed": False, "position": 2})]
+
+
+def test_combined_slack_renders_images_comments_and_other_sources():
+    data = json.loads(summary(1))
+    data["items"][0]["discussion_url"] = "https://news.ycombinator.com/item?id=1"
+    data["items"][0]["other_sources"] = ["BleepingComputer", "The Record"]
+    meta = combined_meta(1, images=["https://example.com/solar.png"])
+    blocks = format_digest_slack_message("Solar & Propagation", json.dumps(data), meta=meta)[0][
+        "blocks"
+    ]
+    assert any(
+        b["type"] == "image" and b["image_url"] == "https://example.com/solar.png" for b in blocks
+    )
+    story_text = next(b["text"]["text"] for b in blocks if b["type"] == "section")
+    assert "+2 more" in story_text
+    assert "<https://news.ycombinator.com/item?id=1|comments>" in story_text
+
+
+def test_discord_combined_embed_bounds_lengths_without_splitting_links():
+    from signalsage.bots.discord_bot import DiscordBot, _combined_embed
+
+    items = [
+        {
+            "headline": f"Story {i} " + ("word " * 12),
+            "summary": "Details " * 60,
+            "url": f"https://example.com/{i}",
+            "discussion_url": f"https://news.ycombinator.com/item?id={i}",
+            "other_sources": ["Feed B"],
+        }
+        for i in range(15)
+    ]
+    more = [
+        {"headline": f"Extra story {i} " + ("x" * 60), "url": f"https://example.com/m{i}"}
+        for i in range(15)
+    ]
+    embed = _combined_embed(
+        "Cybersecurity News",
+        json.dumps({"items": items, "more": more}),
+        {"combined": True},
+    )
+    assert len(embed.description or "") <= 4096
+    assert not (embed.description or "").endswith("[")
+    for field in embed.fields:
+        assert len(field.value or "") <= 1024
+
+    dbot = DiscordBot.__new__(DiscordBot)
+    dbot.cfg = {"digest_channel": "12345"}
+    assert dbot.digest_destination({"slack": "#news", "discord": 987654321}) == (
+        "discord",
+        "987654321",
+    )

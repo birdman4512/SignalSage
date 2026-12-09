@@ -1,9 +1,11 @@
 """Command parsing and dispatch shared by Slack and Discord bots."""
 
+import asyncio
 import logging
 import re
 import shlex
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 
 from signalsage.ioc.models import IOC, IOCType
 
@@ -22,8 +24,11 @@ HELP_TEXT = """\
 • `!digest <tag>` — run a topic by tag (e.g. `!digest cyber`, `!digest vuln`, `!digest ti`)
 • `!digest <name>` — run a topic by partial name match (case-insensitive)
 • `!digest top <N>` — override stories per digest this session (1–20, default 5)
-• `!digest status` — show article, pending delivery and source-error counts
-• `!digest feedback <article-id> useful|less` — save feedback for future source rankings
+• `!digest status` — show article, pending delivery, feedback and source-error counts
+• `!digest sources` — show failing and stale (14+ day) feeds
+• `!digest routing [days]` — show routing & shadow-stage stats for tuning
+• `!digest useful|less <topic> <N>` — rate story #N from a topic's latest post
+• `!digest feedback <article-id> useful|less` — save feedback by article ID
 • `!digest help` — show this reference
 
 *Topic keywords* (scheduled digests and urgent alerts)
@@ -211,9 +216,106 @@ async def handle_digest_command(
         return
 
     if args and args[0] == "status":
-        status = scheduler.store.status()
+        status = await asyncio.to_thread(scheduler.store.status)
+        extra = ""
+        if "stale_sources" in status:
+            extra += f"; stale sources: {status['stale_sources']}"
+        if "feedback_count" in status:
+            extra += f"; feedback votes: {status['feedback_count']}"
         await reply(
-            f"Articles: {status['articles']}; queued deliveries: {status['pending_deliveries']}; source errors: {status['source_errors']}"
+            f"Articles: {status['articles']}; queued deliveries: {status['pending_deliveries']}; "
+            f"source errors: {status['source_errors']}{extra}"
+        )
+    elif args and args[0] == "sources":
+        health = await asyncio.to_thread(scheduler.store.source_health)
+        lines = [
+            f"📡 *Sources:* {health['ok']}/{health['total']} healthy, "
+            f"{len(health['failing'])} failing, {len(health['stale'])} stale (14+ days)"
+        ]
+        if health["failing"]:
+            lines.append("\n*Failing:*")
+            for item in health["failing"][:10]:
+                lines.append(f"• [{item['topic']}] {item['url']} — {item['error'][:100]}")
+        if health["stale"]:
+            lines.append("\n*Stale (no new items in 14+ days):*")
+            for item in health["stale"][:10]:
+                when = (
+                    datetime.fromtimestamp(item["last_new_item"]).strftime("%Y-%m-%d")
+                    if item.get("last_new_item")
+                    else "never"
+                )
+                lines.append(f"• [{item['topic']}] {item['url']} (last new: {when})")
+        await reply("\n".join(lines))
+    elif args and args[0] == "routing":
+        days = 7
+        if len(args) >= 2:
+            try:
+                days = max(1, min(90, int(args[1])))
+            except ValueError:
+                await reply("Usage: `!digest routing [days]` (1–90)")
+                return
+        summary = await asyncio.to_thread(scheduler.store.routing_summary, days)
+        if not summary["total"]:
+            await reply(f"No routing decisions recorded in the last {days} day(s).")
+            return
+        states = ", ".join(f"{k}: {v}" for k, v in sorted(summary["by_state"].items()))
+        lines = [f"🧭 *Routing (last {days}d):* {summary['total']} stories ({states})"]
+        if summary["compared"]:
+            agreed = summary["agreed_match"] + summary["agreed_none"]
+            pct = int(agreed / summary["compared"] * 100)
+            lines.append(
+                f"• Embedding vs AI agreement: {agreed}/{summary['compared']} ({pct}% — "
+                f"{summary['agreed_match']} same topic, {summary['agreed_none']} both none)"
+            )
+        if summary["topic_counts"]:
+            top_live = ", ".join(f"{k} ({v})" for k, v in list(summary["topic_counts"].items())[:6])
+            lines.append(f"• Live routed: {top_live}")
+        if summary["shadow_topic_counts"]:
+            top_shadow = ", ".join(
+                f"{k} ({v})" for k, v in list(summary["shadow_topic_counts"].items())[:6]
+            )
+            lines.append(f"• Shadow picks: {top_shadow}")
+        if summary["samples"]:
+            lines.append("• Recent samples:")
+            for s in summary["samples"][:5]:
+                picks = []
+                if s["routed"]:
+                    picks.append("routed→" + ",".join(s["routed"]))
+                if s["ai"]:
+                    picks.append("AI→" + ",".join(s["ai"]))
+                if s["embedding"]:
+                    picks.append("emb→" + ",".join(s["embedding"]))
+                lines.append(f"  - _{s['title']}_ ({'; '.join(picks)})")
+        await reply("\n".join(lines))
+    elif args and args[0] in ("less", "useful"):
+        useful = args[0] == "useful"
+        if len(args) < 3:
+            await reply(f"Usage: `!digest {args[0]} <topic> <story-number>`")
+            return
+        try:
+            position = int(args[-1])
+        except ValueError:
+            await reply(f"Usage: `!digest {args[0]} <topic> <story-number>`")
+            return
+        if position < 1 or position > 20:
+            await reply("Story number must be between 1 and 20.")
+            return
+        topic_query = " ".join(args[1:-1])
+        topic = scheduler.find_watch_topic(topic_query)
+        if topic is None:
+            await reply(f"⚠️ No topic matching *{topic_query}*.")
+            return
+        article_id = await asyncio.to_thread(
+            scheduler.store.latest_topic_story, topic["name"], position
+        )
+        if not article_id:
+            await reply(f"No recent story #{position} found for *{topic['name']}*.")
+            return
+        saved = await asyncio.to_thread(scheduler.store.record_feedback, article_id, actor, useful)
+        await reply(
+            f"Feedback saved for *{topic['name']}* #{position} (`{'useful' if useful else 'less'}`)."
+            if saved
+            else "Could not save feedback for that story."
         )
     elif args and args[0] == "feedback":
         if (
@@ -223,7 +325,9 @@ async def handle_digest_command(
         ):
             await reply("Usage: !digest feedback <article ID> useful|less")
             return
-        saved = scheduler.store.record_feedback(args[1], actor, args[2] == "useful")
+        saved = await asyncio.to_thread(
+            scheduler.store.record_feedback, args[1], actor, args[2] == "useful"
+        )
         await reply(
             "Feedback saved. Future source rankings will reflect it."
             if saved
