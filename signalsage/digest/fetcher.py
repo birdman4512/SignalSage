@@ -493,7 +493,7 @@ def _holds_content(tag) -> bool:
     share-enabled``, so a boilerplate word in a class proves nothing alone."""
     if tag.name in ("html", "body", "article", "main") or tag.get("role") == "main":
         return True
-    if tag.find(["article", "main"]) is not None or tag.find(attrs={"role": "main"}):
+    if tag.find(["article", "main"]) is not None or tag.find(role="main"):
         return True
     substantive = 0
     for paragraph in tag.find_all("p"):
@@ -562,7 +562,7 @@ def _extract_web_content(html: str, max_chars: int) -> tuple[str, str]:
         for el in (
             soup.find("article"),
             soup.find("main"),
-            soup.find(attrs={"role": "main"}),
+            soup.find(role="main"),
             soup.find(id="content"),
             soup.find(class_="content"),
             soup.find("body"),
