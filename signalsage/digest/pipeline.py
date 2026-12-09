@@ -70,7 +70,8 @@ class DigestPipeline:
         self.source_config: dict[str, dict] = {}
         routing = routing_settings(self.settings)
         self._route_budget = CallBudget(routing["max_ai_calls_per_day"])
-        self._embed_budget = CallBudget(routing["max_embed_calls_per_day"])
+        # The embedding free tier counts every text as a request.
+        self._embed_budget = CallBudget(routing["max_embed_stories_per_day"])
         self._topic_embeddings: dict[tuple[str, str, str], list[float]] = {}
         self._next_ai_route = 0.0
         reddit.configure(self.settings.get("reddit"))
@@ -632,6 +633,7 @@ class DigestPipeline:
             return metrics
         max_topics = max(1, int(cfg["max_topics_per_story"]))
         ai_mode = str(cfg["ai"]).strip().lower()
+        keyword_mode = str(cfg["keywords"]).strip().lower()
         embed_mode = str(cfg["embeddings"]).strip().lower()
         uses_models = ai_mode in ("shadow", "on") or embed_mode in ("shadow", "on")
         since = time.time() - float(cfg["max_age_hours"]) * 3600
@@ -660,11 +662,20 @@ class DigestPipeline:
                 else:
                     choices.append(name)
             clear.sort(reverse=True)
-            picks = [(name, f"keyword match ({score:g})") for score, name in clear[:max_topics]]
+            matched = [(name, f"keyword match ({score:g})") for score, name in clear[:max_topics]]
+            if keyword_mode == "on":
+                picks = matched
+            else:
+                # Shadow or off: keyword matches only inform; later stages decide.
+                picks = []
+                choices = [name for _, name in clear] + choices
+                if keyword_mode == "shadow" and matched:
+                    article["_keyword"] = [name for name, _ in matched]
             slots = max_topics - len(picks)
             if slots <= 0 or not choices or not uses_models:
+                self._log_shadow(article, None)
                 metrics["keyword"] += await self.store.acall(
-                    "route", article["id"], picks, "keywords"
+                    "route", article["id"], picks, "keywords", self._detail(article)
                 )
                 continue
             # Clear matches don't wait for the models.
@@ -707,6 +718,8 @@ class DigestPipeline:
             detail["shadow"] = ai
         if "_embedding" in article:
             detail["embedding"] = article["_embedding"]
+        if "_keyword" in article:
+            detail["keyword"] = article["_keyword"]
         return detail
 
     @staticmethod
@@ -715,9 +728,12 @@ class DigestPipeline:
         embedding: dict = article.get("_embedding") or {}
         shadow_embedding = bool(embedding.get("shadow"))
         would_embed = [t for t, _ in embedding["routed"]] if shadow_embedding else []
-        if not ai and not would_embed:
+        keyword = article.get("_keyword") or []
+        if not ai and not would_embed and not keyword:
             return
         parts = []
+        if keyword:
+            parts.append("keywords → " + ", ".join(keyword))
         if ai is not None:
             parts.append("AI → " + (", ".join(t for t, _ in ai) or "none"))
         if shadow_embedding:
@@ -733,24 +749,39 @@ class DigestPipeline:
             )
         logger.info("Routing (shadow) %r: %s", article["title"][:80], "; ".join(parts))
 
-    async def _embed_articles(self, articles: list[dict], metrics: dict) -> dict:
-        """{article id: unit vector}, from the store or new embedding calls."""
+    async def _embed_articles(self, articles: list[dict], metrics: dict) -> tuple[dict, bool]:
+        """({article id: unit vector}, ok), from the store or new embedding calls.
+
+        ``ok`` is False when the daily cap or an error stopped embedding early;
+        stories skipped only by the per-pass limit just wait for the next pass.
+        """
         key = self.summarizer.embedding_key
         ids = [a["id"] for a in articles]
         vectors = await self.store.acall("embeddings", ids, key)
+        cfg = routing_settings(self.settings)
+        size = max(1, min(100, int(cfg["embed_batch_size"])))
+        # Newest first (route_candidates' order); the rest wait for a later pass.
         missing = [a for a in articles if a["id"] not in vectors]
-        for start in range(0, len(missing), 100):
-            if self._embed_budget.available() <= 0:
-                logger.info("Routing: daily embedding cap (%d) reached", self._embed_budget.per_day)
-                break
-            chunk = missing[start : start + 100]
-            self._embed_budget.spend()
+        missing = missing[: max(0, int(cfg["max_embed_per_pass"]))]
+        for start in range(0, len(missing), size):
+            chunk = missing[start : start + size]
+            if self._embed_budget.available() < len(chunk):
+                logger.info(
+                    "Routing: daily embedding cap (%d stories) reached",
+                    self._embed_budget.per_day,
+                )
+                return vectors, False
+            self._embed_budget.spend(len(chunk))
             metrics["embed_calls"] += 1
-            new = await self.summarizer.embed_texts([embedding_text(a) for a in chunk])
+            try:
+                new = await self.summarizer.embed_texts([embedding_text(a) for a in chunk])
+            except Exception as exc:  # keep what's done; the rest fall back
+                logger.warning("Routing embeddings stopped: %s: %s", type(exc).__name__, exc)
+                return vectors, False
             fresh = {a["id"]: v for a, v in zip(chunk, new, strict=True)}
             await self.store.acall("save_embeddings", key, fresh)
             vectors.update(fresh)
-        return vectors
+        return vectors, True
 
     async def _topic_vectors(self, targets: list[dict], metrics: dict) -> dict:
         """{topic name: unit vector of its description}, cached until it changes."""
@@ -758,9 +789,9 @@ class DigestPipeline:
         wanted = {t["name"]: str(t["description"]).strip() for t in targets}
         missing = [n for n, d in wanted.items() if (key, n, d) not in self._topic_embeddings]
         if missing:
-            if self._embed_budget.available() <= 0:
+            if self._embed_budget.available() < len(missing):
                 return {}
-            self._embed_budget.spend()
+            self._embed_budget.spend(len(missing))
             metrics["embed_calls"] += 1
             new = await self.summarizer.embed_texts([wanted[n] for n in missing])
             for name, vector in zip(missing, new, strict=True):
@@ -777,10 +808,12 @@ class DigestPipeline:
             return waiting
         try:
             topic_vectors = await self._topic_vectors(targets, metrics)
-            vectors = await self._embed_articles(waiting, metrics) if topic_vectors else {}
         except Exception as exc:  # quota gone or model down: the model stage still runs
             logger.warning("Routing embeddings unavailable: %s: %s", type(exc).__name__, exc)
             return waiting
+        if not topic_vectors:
+            return waiting
+        vectors, ok = await self._embed_articles(waiting, metrics)
         route_at = float(cfg["similarity_route"])
         skip_below = float(cfg["similarity_skip"])
         remaining: list[dict] = []
@@ -788,7 +821,9 @@ class DigestPipeline:
         for article in waiting:
             vector = vectors.get(article["id"])
             if vector is None:
-                remaining.append(article)
+                if not ok:
+                    remaining.append(article)  # cap or error: the model decides
+                metrics["deferred"] = metrics.get("deferred", 0) + (1 if ok else 0)
                 continue
             sims = {
                 name: similarity(vector, topic_vectors[name])

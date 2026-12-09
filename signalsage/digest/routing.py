@@ -21,6 +21,7 @@ SHARED_TOPIC = "_shared"
 
 DEFAULTS = {
     "enabled": True,
+    "keywords": "shadow",
     "ai": "shadow",
     "interval_minutes": 60,
     "max_topics_per_story": 1,
@@ -30,7 +31,9 @@ DEFAULTS = {
     "embeddings": "shadow",
     "similarity_route": 0.80,
     "similarity_skip": 0.65,
-    "max_embed_calls_per_day": 200,
+    "embed_batch_size": 50,
+    "max_embed_per_pass": 200,
+    "max_embed_stories_per_day": 900,
 }
 
 EMBED_DIMENSIONS = 256
@@ -99,7 +102,7 @@ def embedding_decision(
 
 
 class CallBudget:
-    """Rolling 24-hour cap on routing model calls (in memory; resets on restart)."""
+    """Rolling 24-hour cap on model requests (in memory; resets on restart)."""
 
     def __init__(self, per_day: int):
         self.per_day = max(0, int(per_day))
@@ -117,5 +120,6 @@ class CallBudget:
         self._trim(time.time())
         return len(self._calls)
 
-    def spend(self) -> None:
-        self._calls.append(time.time())
+    def spend(self, count: int = 1) -> None:
+        now = time.time()
+        self._calls.extend([now] * max(1, count))

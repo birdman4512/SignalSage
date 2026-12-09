@@ -223,7 +223,6 @@ async def test_embed_batches_texts_in_one_call():
         )
     )
     llm = _llm()
-    llm._last_embed = -10.0  # no spacing wait in the test
     assert await llm.embed(["a", "b"], dimensions=2) == [[0.1, 0.2], [0.3, 0.4]]
     body = json.loads(route.calls[0].request.content)
     assert [r["content"]["parts"][0]["text"] for r in body["requests"]] == ["a", "b"]

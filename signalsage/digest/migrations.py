@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -52,6 +52,14 @@ MIGRATIONS: dict[int, str] = {
         CREATE TABLE IF NOT EXISTS embeddings (
             article TEXT PRIMARY KEY, model TEXT NOT NULL, vector BLOB NOT NULL,
             created REAL NOT NULL);
+    """,
+    # Keyword routing first ran live, not in shadow, and routed generic matches
+    # (e.g. every CVE feed entry to a "cve" keyword topic). Undo the routes that
+    # haven't been posted, so the shadow stages look at those stories again.
+    4: """
+        DELETE FROM topic_articles WHERE routed LIKE 'keyword match%'
+            AND state NOT IN ('pending', 'delivered');
+        DELETE FROM routes WHERE state='keywords';
     """,
 }
 
