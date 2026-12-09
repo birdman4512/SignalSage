@@ -11,7 +11,7 @@ import pytest
 from signalsage.config import ConfigError, load_digests, validate_digests
 from signalsage.digest.migrations import migrate
 from signalsage.digest.pipeline import DigestPipeline
-from signalsage.digest.routing import embedding_decision, unit
+from signalsage.digest.routing import TopicProfile, embedding_decision, unit
 from signalsage.digest.store import ArticleStore
 from signalsage.digest.summarizer import DigestSummarizer
 from signalsage.digest.watch import WatchKeywords
@@ -235,14 +235,21 @@ def test_version_1_database_upgrades_in_place(tmp_path):
 
 
 # --- embeddings stage -------------------------------------------------------
+# Topic profiles come from each topic's own stories. Examples are spread so a
+# topic's typical story sits at similarity ~0.64 to its average:
+#   Vulns ≈ x axis, Tech ≈ y axis, World (the stories' home) ≈ z axis.
 
-VECTORS = {
-    "Software vulnerabilities and patches.": [1.0, 0.0, 0.0],
-    "Technology industry news.": [0.0, 1.0, 0.0],
-    "laptop": [0.1, 0.995, 0.0],  # close to Tech
-    "recipe": [0.0, 0.0, 1.0],  # unrelated to both
-    "router": [0.7, 0.7, 0.14],  # unsure between both (0.70 each)
+EXAMPLES = {
+    "Vulns": [[1, 1.2, 0], [1, -1.2, 0]],
+    "Tech": [[1.2, 1, 0], [-1.2, 1, 0]],
+    "World": [[1.2, 0, 1], [-1.2, 0, 1]],
 }
+VECTORS = {
+    "laptop": [0.1, 0.995, 0.0],  # clearly Tech
+    "recipe": [0.0, 0.0, 1.0],  # clearly its home, World
+    "router": [0.7, 0.7, 0.14],  # level between Vulns and Tech
+}
+EMBED = {"embeddings": "on", "ai": "on", "min_examples": 2}
 
 
 def fake_embed(texts):
@@ -253,22 +260,53 @@ def fake_embed(texts):
     return out
 
 
-def with_embeddings(pipeline, fail=False):
+def with_embeddings(pipeline, fail=False, profiles=True):
     pipeline.summarizer.embedding_key = "fake/3"
     pipeline.summarizer.embed_texts = AsyncMock(
         side_effect=RuntimeError("down") if fail else fake_embed
     )
+    if profiles:
+        store = pipeline.store
+        for topic, vectors in EXAMPLES.items():
+            source = {"name": topic, "url": f"https://{topic.lower()}.test/feed"}
+            for i, vector in enumerate(vectors):
+                item = {
+                    "title": f"{topic} example {i}",
+                    "summary": "x",
+                    "link": f"https://{topic.lower()}.test/{i}",
+                    "published_ts": None,
+                }
+                store.ingest(topic, source, [item])
+                with store.connect() as db:
+                    (article,) = db.execute(
+                        "SELECT id FROM articles WHERE json_extract(data,'$.title')=?",
+                        (item["title"],),
+                    ).fetchone()
+                store.save_embeddings("fake/3", {article: unit(vector)})
+                store.route(article, [], "example")  # not a routing candidate
     return pipeline
 
 
-def test_embedding_decision_routes_skips_and_defers():
-    sims = {"A": 0.9, "B": 0.7, "C": 0.3}
-    assert embedding_decision(sims, 1, 0.8, 0.65) == ([("A", 0.9)], ["B"])
-    assert embedding_decision({"C": 0.3}, 1, 0.8, 0.65) == ([], [])
+def test_profile_floor_and_decision():
+    profiles = {name: TopicProfile([unit(v) for v in vs]) for name, vs in EXAMPLES.items()}
+    assert round(profiles["Vulns"].floor, 2) == 0.64
+    laptop, router, recipe = (unit(VECTORS[k]) for k in ("laptop", "router", "recipe"))
+    routed, uncertain, _ = embedding_decision(
+        laptop, ["Vulns", "Tech"], ["World"], profiles, 1, 0.03, 0.02
+    )
+    assert [name for name, _ in routed] == ["Tech"] and uncertain == []
+    assert embedding_decision(router, ["Vulns", "Tech"], ["World"], profiles, 1, 0.03, 0.02)[
+        :2
+    ] == ([], ["Vulns", "Tech"])
+    assert embedding_decision(recipe, ["Vulns", "Tech"], ["World"], profiles, 1, 0.03, 0.02)[
+        :2
+    ] == ([], [])
+    # A topic without a profile yet is always left for the model.
+    assert embedding_decision(laptop, ["Other"], [], profiles, 1, 0.03, 0.02)[1] == ["Other"]
 
 
-async def test_close_embedding_routes_without_a_model_call(tmp_path):
-    pipeline, _ = make(tmp_path, {"embeddings": "on", "ai": "on"})
+async def test_clear_embedding_match_routes_without_a_model_call(tmp_path):
+    pipeline, _ = make(tmp_path, EMBED)
     with_embeddings(pipeline)
     story = ingest(pipeline, "New laptop announced", "https://world.test/e1")
     metrics = await pipeline.route(TOPICS)
@@ -277,8 +315,8 @@ async def test_close_embedding_routes_without_a_model_call(tmp_path):
     pipeline.summarizer.route_batch.assert_not_awaited()
 
 
-async def test_clear_embedding_miss_stops_without_a_model_call(tmp_path):
-    pipeline, _ = make(tmp_path, {"embeddings": "on", "ai": "on"})
+async def test_story_closest_to_its_own_topic_stays_without_a_model_call(tmp_path):
+    pipeline, _ = make(tmp_path, EMBED)
     with_embeddings(pipeline)
     story = ingest(pipeline, "A soup recipe", "https://world.test/e2")
     await pipeline.route(TOPICS)
@@ -289,7 +327,7 @@ async def test_clear_embedding_miss_stops_without_a_model_call(tmp_path):
 
 async def test_unsure_embedding_goes_to_the_model_with_only_unsure_topics(tmp_path):
     route_batch = AsyncMock(side_effect=lambda arts, t: {a["id"]: (["Tech"], "fits") for a in arts})
-    pipeline, _ = make(tmp_path, {"embeddings": "on", "ai": "on"}, route_batch)
+    pipeline, _ = make(tmp_path, EMBED, route_batch)
     with_embeddings(pipeline)
     story = ingest(pipeline, "Home router flaw", "https://world.test/e3")
     await pipeline.route(TOPICS)
@@ -298,9 +336,27 @@ async def test_unsure_embedding_goes_to_the_model_with_only_unsure_topics(tmp_pa
     assert linked(pipeline, story) == ["Tech", "World"]
 
 
+async def test_topics_without_enough_examples_go_to_the_model(tmp_path):
+    route_batch = AsyncMock(return_value={})
+    pipeline, _ = make(tmp_path, {**EMBED, "min_examples": 5}, route_batch)
+    with_embeddings(pipeline)  # only two examples each
+    ingest(pipeline, "New laptop announced", "https://world.test/e7")
+    await pipeline.route(TOPICS)
+    route_batch.assert_awaited_once()
+
+
+async def test_routed_stories_are_not_used_as_examples(tmp_path):
+    pipeline, _ = make(tmp_path, EMBED)
+    with_embeddings(pipeline)
+    story = ingest(pipeline, "New laptop announced", "https://world.test/e8")
+    await pipeline.route(TOPICS)  # routed to Tech
+    examples = pipeline.store.topic_examples("Tech", "fake/3", 0)
+    assert len(examples) == 2 and linked(pipeline, story) == ["Tech", "World"]
+
+
 async def test_shadow_embeddings_record_beside_the_model(tmp_path, caplog):
     route_batch = AsyncMock(side_effect=lambda arts, t: {a["id"]: ([], "none") for a in arts})
-    pipeline, _ = make(tmp_path, {"embeddings": "shadow", "ai": "on"}, route_batch)
+    pipeline, _ = make(tmp_path, {**EMBED, "embeddings": "shadow"}, route_batch)
     with_embeddings(pipeline)
     story = ingest(pipeline, "New laptop announced", "https://world.test/e4")
     with caplog.at_level("INFO"):
@@ -308,25 +364,28 @@ async def test_shadow_embeddings_record_beside_the_model(tmp_path, caplog):
     route_batch.assert_awaited_once()  # shadow embeddings don't skip the model
     assert linked(pipeline, story) == ["World"]
     with pipeline.store.connect() as db:
-        record = json.loads(db.execute("SELECT topics FROM routes").fetchone()[0])
+        record = json.loads(
+            db.execute("SELECT topics FROM routes WHERE article=?", (story,)).fetchone()[0]
+        )
     assert record["embedding"]["routed"][0][0] == "Tech"
-    assert "embeddings → Tech" in caplog.text
+    assert "embeddings → Tech +" in caplog.text
+    assert "3/3 topics have enough examples" in caplog.text
 
 
 async def test_embeddings_are_stored_and_reused(tmp_path):
-    pipeline, _ = make(tmp_path, {"embeddings": "on", "ai": "on"})  # model decides nothing
+    pipeline, _ = make(tmp_path, EMBED)  # model decides nothing
     with_embeddings(pipeline)
     ingest(pipeline, "Home router flaw", "https://world.test/e5")
     await pipeline.route(TOPICS)
-    calls = pipeline.summarizer.embed_texts.await_count  # topics + story
+    calls = pipeline.summarizer.embed_texts.await_count
     pipeline._next_ai_route = 0
     await pipeline.route(TOPICS)  # story still undecided: looked at again
-    assert pipeline.summarizer.embed_texts.await_count == calls
+    assert pipeline.summarizer.embed_texts.await_count == calls == 1
 
 
 async def test_embedding_failure_falls_back_to_the_model(tmp_path):
     route_batch = AsyncMock(side_effect=lambda arts, t: {a["id"]: (["Tech"], "fits") for a in arts})
-    pipeline, _ = make(tmp_path, {"embeddings": "on", "ai": "on"}, route_batch)
+    pipeline, _ = make(tmp_path, EMBED, route_batch)
     with_embeddings(pipeline, fail=True)
     story = ingest(pipeline, "New laptop announced", "https://world.test/e6")
     await pipeline.route(TOPICS)
@@ -383,7 +442,7 @@ async def test_embedding_daily_cap_falls_back_to_the_model(tmp_path):
     route_batch = AsyncMock(return_value={})
     pipeline, _ = make(
         tmp_path,
-        {"embeddings": "on", "ai": "on", "max_embed_stories_per_day": 2},  # topics use both
+        {"embeddings": "on", "ai": "on", "max_embed_stories_per_day": 0},
         route_batch,
     )
     with_embeddings(pipeline)

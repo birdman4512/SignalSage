@@ -29,8 +29,10 @@ DEFAULTS = {
     "ai_batch_size": 40,
     "max_age_hours": 24,
     "embeddings": "shadow",
-    "similarity_route": 0.80,
-    "similarity_skip": 0.65,
+    "margin_route": 0.03,
+    "margin_uncertain": 0.02,
+    "min_examples": 20,
+    "example_days": 7,
     "embed_batch_size": 50,
     "max_embed_per_pass": 200,
     "max_embed_stories_per_day": 900,
@@ -87,18 +89,62 @@ def embedding_text(article: dict) -> str:
     return f"{article.get('title', '')}\n{str(article.get('summary', ''))[:300]}"
 
 
-def embedding_decision(
-    sims: dict[str, float], slots: int, route_at: float, skip_below: float
-) -> tuple[list[tuple[str, float]], list[str]]:
-    """(topics to route, topics still uncertain) from per-topic similarities.
+class TopicProfile:
+    """What a topic's stories look like: the average of its own sources' recent
+    stories, and how close its typical story is to that average."""
 
-    At or above *route_at* routes (best first, at most *slots*); below
-    *skip_below* rules a topic out; anything between is left for the model.
+    def __init__(self, vectors: list[list[float]]):
+        dims = len(vectors[0])
+        mean = [sum(v[i] for v in vectors) / len(vectors) for i in range(dims)]
+        self.centroid = unit(mean)
+        sims = sorted(similarity(v, self.centroid) for v in vectors)
+        # 10th percentile: nine in ten of the topic's own stories are this close.
+        self.floor = sims[len(sims) // 10]
+        self.count = len(vectors)
+
+
+def embedding_decision(
+    vector: list[float],
+    choices: list[str],
+    home: list[str],
+    profiles: dict[str, TopicProfile],
+    slots: int,
+    margin_route: float,
+    margin_uncertain: float,
+) -> tuple[list[tuple[str, float]], list[str], float | None]:
+    """(topics to route with their lead, topics still uncertain, best lead).
+
+    The story is compared with every candidate topic and with the topics it
+    already belongs to (*home*). A candidate routes when the story is at least
+    as close as that topic's typical story (its floor) AND closer to it than to
+    any other topic by *margin_route*. Near misses are uncertain (left for the
+    model); the rest are ruled out. Candidates with no profile yet (too few
+    examples) are always uncertain. The best lead (None without profiles) is
+    for logging the spread, to tune the margins.
     """
-    ranked = sorted(sims.items(), key=lambda item: item[1], reverse=True)
-    routed = [(name, sim) for name, sim in ranked if sim >= route_at][:slots]
-    uncertain = [name for name, sim in ranked if skip_below <= sim < route_at]
-    return routed, uncertain
+    sims = {
+        name: similarity(vector, profiles[name].centroid)
+        for name in {*choices, *home}
+        if name in profiles
+    }
+    routed: list[tuple[str, float]] = []
+    uncertain: list[str] = []
+    best: float | None = None
+    for name in choices:
+        if name not in profiles:
+            uncertain.append(name)
+            continue
+        sim = sims[name]
+        others = [s for other, s in sims.items() if other != name]
+        lead = sim - max(others) if others else margin_route
+        best = lead if best is None else max(best, lead)
+        floor = profiles[name].floor
+        if sim >= floor and lead >= margin_route:
+            routed.append((name, lead))
+        elif sim >= floor - margin_uncertain and lead > -margin_uncertain:
+            uncertain.append(name)
+    routed.sort(key=lambda item: item[1], reverse=True)
+    return routed[:slots], uncertain, best
 
 
 class CallBudget:

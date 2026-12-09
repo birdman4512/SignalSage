@@ -15,12 +15,12 @@ from .fetcher import _transcribe_audio, clean_title, parse_lookback
 from .ranking import contains, fingerprint, score_article, similar_story
 from .routing import (
     CallBudget,
+    TopicProfile,
     embedding_decision,
     embedding_text,
     keyword_score,
     routed_topics,
     routing_settings,
-    similarity,
     vetoed,
 )
 from .store import ArticleStore
@@ -72,7 +72,6 @@ class DigestPipeline:
         self._route_budget = CallBudget(routing["max_ai_calls_per_day"])
         # The embedding free tier counts every text as a request.
         self._embed_budget = CallBudget(routing["max_embed_stories_per_day"])
-        self._topic_embeddings: dict[tuple[str, str, str], list[float]] = {}
         self._next_ai_route = 0.0
         reddit.configure(self.settings.get("reddit"))
 
@@ -737,10 +736,12 @@ class DigestPipeline:
         if ai is not None:
             parts.append("AI → " + (", ".join(t for t, _ in ai) or "none"))
         if shadow_embedding:
-            sims = ", ".join(f"{t} {s:.2f}" for t, s in embedding["routed"])
+            sims = ", ".join(f"{t} {s:+.2f}" for t, s in embedding["routed"])
+            best = embedding.get("best")
+            none = f"none (best lead {best:+.2f})" if best is not None else "none (no profiles yet)"
             parts.append(
                 "embeddings → "
-                + (sims or f"none (best {embedding['best']:.2f})")
+                + (sims or none)
                 + (
                     f"; unsure: {', '.join(embedding['uncertain'])}"
                     if embedding["uncertain"]
@@ -783,41 +784,37 @@ class DigestPipeline:
             vectors.update(fresh)
         return vectors, True
 
-    async def _topic_vectors(self, targets: list[dict], metrics: dict) -> dict:
-        """{topic name: unit vector of its description}, cached until it changes."""
+    async def _topic_profiles(self, names: set[str], cfg: dict) -> dict[str, TopicProfile]:
+        """Profiles for topics with at least ``min_examples`` embedded stories."""
         key = self.summarizer.embedding_key
-        wanted = {t["name"]: str(t["description"]).strip() for t in targets}
-        missing = [n for n, d in wanted.items() if (key, n, d) not in self._topic_embeddings]
-        if missing:
-            if self._embed_budget.available() < len(missing):
-                return {}
-            self._embed_budget.spend(len(missing))
-            metrics["embed_calls"] += 1
-            new = await self.summarizer.embed_texts([wanted[n] for n in missing])
-            for name, vector in zip(missing, new, strict=True):
-                self._topic_embeddings[(key, name, wanted[name])] = vector
-        return {n: self._topic_embeddings[(key, n, d)] for n, d in wanted.items()}
+        since = time.time() - float(cfg["example_days"]) * 86400
+        profiles: dict[str, TopicProfile] = {}
+        for name in sorted(names):
+            vectors = await self.store.acall("topic_examples", name, key, since)
+            if len(vectors) >= int(cfg["min_examples"]):
+                profiles[name] = TopicProfile(vectors)
+        return profiles
 
     async def _route_with_embeddings(self, waiting, targets, cfg, mode, metrics) -> list[dict]:
-        """Route close matches, drop clear misses; return stories for the model.
+        """Route clear matches, drop clear misses; return stories for the model.
 
-        In shadow mode every story goes on to the model, with what embeddings
-        would have done attached for logging and the routes record.
+        Each topic is described by its own sources' recent stories (see
+        ``routing.TopicProfile``), so routing compares a story with what each
+        topic actually carries. In shadow mode every story goes on to the
+        model, with what embeddings would have done attached for logging and
+        the routes record.
         """
         if not hasattr(self.summarizer, "embed_texts"):
             return waiting
-        try:
-            topic_vectors = await self._topic_vectors(targets, metrics)
-        except Exception as exc:  # quota gone or model down: the model stage still runs
-            logger.warning("Routing embeddings unavailable: %s: %s", type(exc).__name__, exc)
-            return waiting
-        if not topic_vectors:
-            return waiting
         vectors, ok = await self._embed_articles(waiting, metrics)
-        route_at = float(cfg["similarity_route"])
-        skip_below = float(cfg["similarity_skip"])
+        names = {t["name"] for t in targets}
+        for article in waiting:
+            names.update(t for t in article.get("linked") or [] if not t.startswith("_"))
+        profiles = await self._topic_profiles(names, cfg)
+        margin_route = float(cfg["margin_route"])
+        margin_uncertain = float(cfg["margin_uncertain"])
         remaining: list[dict] = []
-        best_seen: list[float] = []
+        leads: list[float] = []
         for article in waiting:
             vector = vectors.get(article["id"])
             if vector is None:
@@ -825,22 +822,26 @@ class DigestPipeline:
                     remaining.append(article)  # cap or error: the model decides
                 metrics["deferred"] = metrics.get("deferred", 0) + (1 if ok else 0)
                 continue
-            sims = {
-                name: similarity(vector, topic_vectors[name])
-                for name in article["_choices"]
-                if name in topic_vectors
-            }
-            routed, uncertain = embedding_decision(sims, article["_slots"], route_at, skip_below)
-            best = max(sims.values(), default=0.0)
-            best_seen.append(best)
+            home = [t for t in article.get("linked") or [] if t in profiles]
+            routed, uncertain, best_lead = embedding_decision(
+                vector,
+                article["_choices"],
+                home,
+                profiles,
+                article["_slots"],
+                margin_route,
+                margin_uncertain,
+            )
+            if best_lead is not None:
+                leads.append(best_lead)
             article["_embedding"] = {
-                "routed": [[name, round(sim, 3)] for name, sim in routed],
+                "routed": [[name, round(lead, 3)] for name, lead in routed],
                 "uncertain": uncertain,
-                "best": round(best, 3),
+                "best": round(best_lead, 3) if best_lead is not None else None,
                 "shadow": mode != "on",
             }
             if mode == "on":
-                extra = [(name, f"embedding match ({sim:.2f})") for name, sim in routed]
+                extra = [(name, f"embedding match (+{lead:.2f})") for name, lead in routed]
                 if extra or not uncertain:
                     metrics["embedding"] += await self.store.acall(
                         "route",
@@ -852,14 +853,21 @@ class DigestPipeline:
                     continue
                 article["_choices"] = uncertain
             remaining.append(article)
-        if best_seen:
-            best_seen.sort()
+        if vectors:
+            leads.sort()
+            spread = (
+                f"best lead p50 {leads[len(leads) // 2]:+.2f}, p90 "
+                f"{leads[int(len(leads) * 0.9)]:+.2f}, max {leads[-1]:+.2f}"
+                if leads
+                else "no leads yet"
+            )
             logger.info(
-                "Routing embeddings: %d stories, best similarity p50 %.2f, p90 %.2f, max %.2f",
-                len(best_seen),
-                best_seen[len(best_seen) // 2],
-                best_seen[int(len(best_seen) * 0.9)],
-                best_seen[-1],
+                "Routing embeddings: %d stories; %d/%d topics have enough examples (%s); %s",
+                len([a for a in waiting if a["id"] in vectors]),
+                len(profiles),
+                len(names),
+                ", ".join(f"{n} {p.count}" for n, p in profiles.items()) or "none",
+                spread,
             )
         return remaining
 
