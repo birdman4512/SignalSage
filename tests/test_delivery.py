@@ -240,3 +240,24 @@ def test_discord_combined_embed_bounds_lengths_without_splitting_links():
         "discord",
         "987654321",
     )
+
+
+def test_source_health_skips_sources_no_longer_collected(tmp_path):
+    import time as _time
+
+    from signalsage.digest.store import ArticleStore
+
+    store = ArticleStore(str(tmp_path))
+    now = _time.time()
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO sources(topic,url,last_attempt,status,error) VALUES (?,?,?,?,?)",
+            ("T", "https://gone.test/rss", now - 5 * 86400, "error", "Source download failed"),
+        )
+        db.execute(
+            "INSERT INTO sources(topic,url,last_attempt,status,error) VALUES (?,?,?,?,?)",
+            ("T", "https://live.test/rss", now - 600, "error", "Source download failed"),
+        )
+    health = store.source_health()
+    assert [item["url"] for item in health["failing"]] == ["https://live.test/rss"]
+    assert health["total"] == 1
