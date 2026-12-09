@@ -181,3 +181,12 @@ def test_local_config_is_merged_over_tracked_config(tmp_path):
     cfg = load_config(str(tmp_path / "config.yaml"))
     assert cfg["digest"]["timezone"] == "UTC"
     assert cfg["digest"]["profile"] == {"minimum_score": 2.5, "topics": {"ransomware": 3}}
+
+
+def test_post_mode_must_be_known():
+    from signalsage.config import ConfigError, validate_digests
+
+    topic = {"name": "T", "sources": [], "post_mode": "individual"}
+    validate_digests({"topics": [topic]})
+    with pytest.raises(ConfigError, match="post_mode"):
+        validate_digests({"topics": [{**topic, "post_mode": "threaded"}]})

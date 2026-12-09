@@ -5,6 +5,7 @@ tags: [mytag]                     # unique across topics
 schedule: "0 9,16 * * *"          # digest.timezone; use mon-fri for weekdays
 digest_channel: "#my-channel"    # Slack ID/name; Discord numeric channel ID
 top_stories_count: 5
+# post_mode: individual          # one post per story; default digest.post_mode (combined)
 keywords: ["local LLM", "ransomware"]
 exclude_keywords: ["sponsored"]
 # lookback: "7d"                 # initial import only; default digest.bootstrap_days

@@ -100,13 +100,14 @@ digest:
   fetch_article_text: true
   enrich_cves: true                # reuse existing IOC providers for article CVEs
   top_stories_count: 5
+  post_mode: combined              # combined = all stories in one post; individual = one post per story
   headline_count: 5                # extra headline-only links per post (no LLM cost); topics can override
   seed_vote_reactions: ${SEED_VOTE_REACTIONS:-true}  # bot pre-adds 👍/👎 to each story; false = users add their own
   profile:
     minimum_score: 2.5
     topics: {}                    # e.g. {"ransomware": 3, "local LLM": 3}
     products: []                   # add products you actually use
-    geography: []                  # e.g. ["Brisbane", "Queensland"]
+    geography: []                  # e.g. ["Springfield"]
     sources: {}                    # host -> bonus, e.g. {"abc.net.au": 0.5}
     exclude: ["sponsored"]
 
