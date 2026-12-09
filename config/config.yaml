@@ -131,15 +131,23 @@ digest:
       - "out-of-band"
 
   # Routing: stories from every source (config/sources.yaml) are offered to each
-  # topic that has a `description`. A headline keyword match routes a story
-  # straight away; the rest go to Gemini in batches (at most every
-  # interval_minutes, within max_ai_calls_per_day) to pick topics from that list.
-  # ai: off = keywords only; shadow = Gemini decides but only logs ("Routing
-  # (shadow) would add ..."); on = act on it. `routing: false` turns it all off.
+  # topic that has a `description`, in three stages:
+  #   1. a headline keyword match routes a story straight away (no model calls);
+  #   2. every interval_minutes, embeddings (gemini_embedding_model, its own
+  #      quota) compare the rest with each topic's description: similarity at or
+  #      above similarity_route routes, below similarity_skip rules a topic out;
+  #   3. what's left goes to Gemini in batches to pick topics from that list.
+  # Each stage: off; shadow = decide but only log ("Routing (shadow) ...: AI → ...;
+  # embeddings → ...") and record; on = act. `routing: false` turns it all off.
+  # The log also prints the similarity spread each pass, for tuning thresholds.
   routing:
+    embeddings: shadow
     ai: shadow
     interval_minutes: 60
     max_topics_per_story: 1        # extra topics a story can be routed to
+    similarity_route: 0.80
+    similarity_skip: 0.65
+    max_embed_calls_per_day: 200   # rolling 24 h; up to 100 stories per call
     max_ai_calls_per_day: 24       # rolling 24 h; beyond it, keyword routing only
     ai_batch_size: 40              # stories per Gemini call (headline + short excerpt)
     max_age_hours: 24              # stories older than this are never routed
@@ -169,6 +177,7 @@ digest:
   # use free-tier prompts to improve its products.
   gemini_api_key: "${GEMINI_API_KEY:-}"
   gemini_model: "${GEMINI_MODEL:-gemini-flash-lite-latest}"
+  gemini_embedding_model: "${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}"  # routing; own quota
   gemini_min_interval: 6            # seconds between calls (6s ≈ 10 requests/min)
   gemini_thinking_budget: null      # omit (gemini-3.x rejects it); 0 disables thinking on gemini-2.5
   gemini_timeout: 120

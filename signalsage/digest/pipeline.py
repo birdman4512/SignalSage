@@ -13,7 +13,16 @@ from . import reddit
 from .collection import collect_source, fetch_article_text
 from .fetcher import _transcribe_audio, clean_title, parse_lookback
 from .ranking import contains, fingerprint, score_article, similar_story
-from .routing import CallBudget, keyword_score, routed_topics, routing_settings, vetoed
+from .routing import (
+    CallBudget,
+    embedding_decision,
+    embedding_text,
+    keyword_score,
+    routed_topics,
+    routing_settings,
+    similarity,
+    vetoed,
+)
 from .store import ArticleStore
 from .summarizer import SummaryValidationError, excerpt_summary
 from .transcripts import fetch_transcript, select_passages, transcript_url
@@ -59,7 +68,10 @@ class DigestPipeline:
         self._generation_retry: dict[str, float] = {}
         # Every configured source by URL, for per-source settings of routed stories.
         self.source_config: dict[str, dict] = {}
-        self._route_budget = CallBudget(routing_settings(self.settings)["max_ai_calls_per_day"])
+        routing = routing_settings(self.settings)
+        self._route_budget = CallBudget(routing["max_ai_calls_per_day"])
+        self._embed_budget = CallBudget(routing["max_embed_calls_per_day"])
+        self._topic_embeddings: dict[tuple[str, str, str], list[float]] = {}
         self._next_ai_route = 0.0
         reddit.configure(self.settings.get("reddit"))
 
@@ -598,18 +610,30 @@ class DigestPipeline:
         """Offer recent stories from every source to every routed topic.
 
         Clear keyword matches are linked straight away. Stories with room for
-        more topics go to the model at most every ``interval_minutes``, in
-        batches, within a rolling daily call cap; ``ai: shadow`` only logs and
-        records what it would have routed. Undecided stories age out after
-        ``max_age_hours``.
+        more topics are looked at again at most every ``interval_minutes``:
+        embeddings compare each with the topic descriptions (close matches
+        route, clear misses stop), then the uncertain rest go to the model in
+        batches. Both stages have rolling daily call caps, and either can run
+        in ``shadow`` mode, which records and logs what it would have routed
+        without acting. Undecided stories age out after ``max_age_hours``.
         """
         cfg = routing_settings(self.settings)
         targets = routed_topics(topics)
-        metrics = {"considered": 0, "keyword": 0, "ai": 0, "shadow": 0, "calls": 0}
+        metrics = {
+            "considered": 0,
+            "keyword": 0,
+            "embedding": 0,
+            "ai": 0,
+            "shadow": 0,
+            "calls": 0,
+            "embed_calls": 0,
+        }
         if not cfg["enabled"] or not targets:
             return metrics
         max_topics = max(1, int(cfg["max_topics_per_story"]))
-        mode = str(cfg["ai"]).strip().lower()
+        ai_mode = str(cfg["ai"]).strip().lower()
+        embed_mode = str(cfg["embeddings"]).strip().lower()
+        uses_models = ai_mode in ("shadow", "on") or embed_mode in ("shadow", "on")
         since = time.time() - float(cfg["max_age_hours"]) * 3600
         articles = await self.store.acall("route_candidates", since)
         waiting: list[dict] = []
@@ -638,27 +662,171 @@ class DigestPipeline:
             clear.sort(reverse=True)
             picks = [(name, f"keyword match ({score:g})") for score, name in clear[:max_topics]]
             slots = max_topics - len(picks)
-            if slots <= 0 or not choices or mode not in ("shadow", "on"):
+            if slots <= 0 or not choices or not uses_models:
                 metrics["keyword"] += await self.store.acall(
                     "route", article["id"], picks, "keywords"
                 )
                 continue
-            # Clear matches don't wait for the model.
+            # Clear matches don't wait for the models.
             if picks:
                 metrics["keyword"] += await self.store.acall("route", article["id"], picks, None)
             article.update(_picks=picks, _choices=choices, _slots=slots)
             waiting.append(article)
         if waiting and time.monotonic() >= self._next_ai_route:
             self._next_ai_route = time.monotonic() + float(cfg["interval_minutes"]) * 60
-            await self._route_with_model(waiting, targets, cfg, mode, metrics)
-        if metrics["keyword"] or metrics["ai"] or metrics["shadow"] or metrics["calls"]:
+            if embed_mode in ("shadow", "on"):
+                waiting = await self._route_with_embeddings(
+                    waiting, targets, cfg, embed_mode, metrics
+                )
+            if ai_mode in ("shadow", "on"):
+                await self._route_with_model(waiting, targets, cfg, ai_mode, metrics)
+            else:
+                for article in waiting:
+                    self._log_shadow(article, [])
+                    await self.store.acall(
+                        "route", article["id"], article["_picks"], "keywords", self._detail(article)
+                    )
+        if any(
+            metrics[k] for k in ("keyword", "embedding", "ai", "shadow", "calls", "embed_calls")
+        ):
             logger.info(
-                "Routing: %s (model calls today %d/%d)",
+                "Routing: %s (model calls today %d/%d, embedding calls %d/%d)",
                 metrics,
                 self._route_budget.used(),
                 self._route_budget.per_day,
+                self._embed_budget.used(),
+                self._embed_budget.per_day,
             )
         return metrics
+
+    @staticmethod
+    def _detail(article: dict, ai: list | None = None) -> dict:
+        """What the shadow stages would have done, for the routes record."""
+        detail: dict = {}
+        if ai is not None:
+            detail["shadow"] = ai
+        if "_embedding" in article:
+            detail["embedding"] = article["_embedding"]
+        return detail
+
+    @staticmethod
+    def _log_shadow(article: dict, ai: list | None) -> None:
+        """Log shadow decisions side by side, so the stages can be compared."""
+        embedding: dict = article.get("_embedding") or {}
+        shadow_embedding = bool(embedding.get("shadow"))
+        would_embed = [t for t, _ in embedding["routed"]] if shadow_embedding else []
+        if not ai and not would_embed:
+            return
+        parts = []
+        if ai is not None:
+            parts.append("AI → " + (", ".join(t for t, _ in ai) or "none"))
+        if shadow_embedding:
+            sims = ", ".join(f"{t} {s:.2f}" for t, s in embedding["routed"])
+            parts.append(
+                "embeddings → "
+                + (sims or f"none (best {embedding['best']:.2f})")
+                + (
+                    f"; unsure: {', '.join(embedding['uncertain'])}"
+                    if embedding["uncertain"]
+                    else ""
+                )
+            )
+        logger.info("Routing (shadow) %r: %s", article["title"][:80], "; ".join(parts))
+
+    async def _embed_articles(self, articles: list[dict], metrics: dict) -> dict:
+        """{article id: unit vector}, from the store or new embedding calls."""
+        key = self.summarizer.embedding_key
+        ids = [a["id"] for a in articles]
+        vectors = await self.store.acall("embeddings", ids, key)
+        missing = [a for a in articles if a["id"] not in vectors]
+        for start in range(0, len(missing), 100):
+            if self._embed_budget.available() <= 0:
+                logger.info("Routing: daily embedding cap (%d) reached", self._embed_budget.per_day)
+                break
+            chunk = missing[start : start + 100]
+            self._embed_budget.spend()
+            metrics["embed_calls"] += 1
+            new = await self.summarizer.embed_texts([embedding_text(a) for a in chunk])
+            fresh = {a["id"]: v for a, v in zip(chunk, new, strict=True)}
+            await self.store.acall("save_embeddings", key, fresh)
+            vectors.update(fresh)
+        return vectors
+
+    async def _topic_vectors(self, targets: list[dict], metrics: dict) -> dict:
+        """{topic name: unit vector of its description}, cached until it changes."""
+        key = self.summarizer.embedding_key
+        wanted = {t["name"]: str(t["description"]).strip() for t in targets}
+        missing = [n for n, d in wanted.items() if (key, n, d) not in self._topic_embeddings]
+        if missing:
+            if self._embed_budget.available() <= 0:
+                return {}
+            self._embed_budget.spend()
+            metrics["embed_calls"] += 1
+            new = await self.summarizer.embed_texts([wanted[n] for n in missing])
+            for name, vector in zip(missing, new, strict=True):
+                self._topic_embeddings[(key, name, wanted[name])] = vector
+        return {n: self._topic_embeddings[(key, n, d)] for n, d in wanted.items()}
+
+    async def _route_with_embeddings(self, waiting, targets, cfg, mode, metrics) -> list[dict]:
+        """Route close matches, drop clear misses; return stories for the model.
+
+        In shadow mode every story goes on to the model, with what embeddings
+        would have done attached for logging and the routes record.
+        """
+        if not hasattr(self.summarizer, "embed_texts"):
+            return waiting
+        try:
+            topic_vectors = await self._topic_vectors(targets, metrics)
+            vectors = await self._embed_articles(waiting, metrics) if topic_vectors else {}
+        except Exception as exc:  # quota gone or model down: the model stage still runs
+            logger.warning("Routing embeddings unavailable: %s: %s", type(exc).__name__, exc)
+            return waiting
+        route_at = float(cfg["similarity_route"])
+        skip_below = float(cfg["similarity_skip"])
+        remaining: list[dict] = []
+        best_seen: list[float] = []
+        for article in waiting:
+            vector = vectors.get(article["id"])
+            if vector is None:
+                remaining.append(article)
+                continue
+            sims = {
+                name: similarity(vector, topic_vectors[name])
+                for name in article["_choices"]
+                if name in topic_vectors
+            }
+            routed, uncertain = embedding_decision(sims, article["_slots"], route_at, skip_below)
+            best = max(sims.values(), default=0.0)
+            best_seen.append(best)
+            article["_embedding"] = {
+                "routed": [[name, round(sim, 3)] for name, sim in routed],
+                "uncertain": uncertain,
+                "best": round(best, 3),
+                "shadow": mode != "on",
+            }
+            if mode == "on":
+                extra = [(name, f"embedding match ({sim:.2f})") for name, sim in routed]
+                if extra or not uncertain:
+                    metrics["embedding"] += await self.store.acall(
+                        "route",
+                        article["id"],
+                        article["_picks"] + extra,
+                        "embedding",
+                        self._detail(article),
+                    )
+                    continue
+                article["_choices"] = uncertain
+            remaining.append(article)
+        if best_seen:
+            best_seen.sort()
+            logger.info(
+                "Routing embeddings: %d stories, best similarity p50 %.2f, p90 %.2f, max %.2f",
+                len(best_seen),
+                best_seen[len(best_seen) // 2],
+                best_seen[int(len(best_seen) * 0.9)],
+                best_seen[-1],
+            )
+        return remaining
 
     async def _route_with_model(self, waiting, targets, cfg, mode, metrics) -> None:
         topics = [
@@ -692,19 +860,23 @@ class DigestPipeline:
                 extra = [(t, f"AI: {reason}") for t in chosen if t in article["_choices"]]
                 extra = extra[: article["_slots"]]
                 if mode == "on":
+                    self._log_shadow(article, None)
                     metrics["ai"] += await self.store.acall(
-                        "route", article["id"], article["_picks"] + extra, "ai"
+                        "route",
+                        article["id"],
+                        article["_picks"] + extra,
+                        "ai",
+                        self._detail(article),
                     )
                 else:
-                    if extra:
-                        metrics["shadow"] += len(extra)
-                        logger.info(
-                            "Routing (shadow) would add %r to %s",
-                            article["title"][:80],
-                            ", ".join(t for t, _ in extra),
-                        )
+                    metrics["shadow"] += len(extra)
+                    self._log_shadow(article, extra)
                     await self.store.acall(
-                        "route", article["id"], article["_picks"], "shadow", extra
+                        "route",
+                        article["id"],
+                        article["_picks"],
+                        "shadow",
+                        self._detail(article, extra),
                     )
 
     def _record_message(self, platform: str, message: str, meta: dict, index: int) -> None:

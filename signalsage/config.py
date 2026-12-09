@@ -81,9 +81,22 @@ def validate_config(config: dict) -> dict:
         if routing is not None and routing is not False:
             if not isinstance(routing, dict):
                 raise ConfigError("digest.routing must be a mapping")
-            ai = str(routing.get("ai", "shadow")).strip().lower()
-            if ai not in ("off", "shadow", "on"):
-                raise ConfigError("digest.routing.ai must be one of: off, shadow, on")
+            for stage in ("ai", "embeddings"):
+                value = str(routing.get(stage, "shadow")).strip().lower()
+                if value not in ("off", "shadow", "on"):
+                    raise ConfigError(f"digest.routing.{stage} must be one of: off, shadow, on")
+            for key in ("similarity_route", "similarity_skip"):
+                value = routing.get(key, 0.5)
+                if (
+                    not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not -1 <= value <= 1
+                ):
+                    raise ConfigError(f"digest.routing.{key} must be a number from -1 to 1")
+            if float(routing.get("similarity_skip", 0.65)) > float(
+                routing.get("similarity_route", 0.80)
+            ):
+                raise ConfigError("digest.routing.similarity_skip must not exceed similarity_route")
             for key in (
                 "interval_minutes",
                 "max_topics_per_story",
@@ -92,12 +105,9 @@ def validate_config(config: dict) -> dict:
             ):
                 if key in routing:
                     _positive_number(routing[key], f"digest.routing.{key}")
-            if "max_ai_calls_per_day" in routing:
-                _positive_number(
-                    routing["max_ai_calls_per_day"],
-                    "digest.routing.max_ai_calls_per_day",
-                    allow_zero=True,
-                )
+            for key in ("max_ai_calls_per_day", "max_embed_calls_per_day"):
+                if key in routing:
+                    _positive_number(routing[key], f"digest.routing.{key}", allow_zero=True)
         urgent = digest.get("urgent")
         if urgent:
             if not isinstance(urgent, dict):

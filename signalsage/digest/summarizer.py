@@ -12,6 +12,7 @@ from signalsage.ioc.models import IOC
 from signalsage.llm.base import BaseLLM
 
 from .ranking import fingerprint
+from .routing import EMBED_DIMENSIONS, unit
 
 logger = logging.getLogger(__name__)
 PROMPT_VERSION = "articles-v1"
@@ -316,6 +317,18 @@ class DigestSummarizer:
             ):
                 out[item["art_id"]] = (item["relevant"], item["reason"][:160])
         return out
+
+    @property
+    def embedding_key(self) -> str:
+        """Identifies stored embeddings: a new model or size means new vectors."""
+        return f"{getattr(self.llm, 'embedding_model', 'none')}/{EMBED_DIMENSIONS}"
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Unit-length embeddings for up to 100 texts, in order."""
+        embed = getattr(self.llm, "embed", None)
+        if embed is None:
+            raise RuntimeError("the model backend has no embeddings")
+        return [unit(v) for v in await embed(texts, EMBED_DIMENSIONS)]
 
     async def route_batch(self, articles: list[dict], topics: list[dict]) -> dict:
         """Choose topics for several stories in ONE call.

@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 import uuid
+from array import array
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -178,18 +179,40 @@ class ArticleStore:
             out.append(article)
         return out
 
+    def embeddings(self, articles: list[str], model: str) -> dict[str, list[float]]:
+        """Stored unit vectors for *articles* made by *model*."""
+        out: dict[str, list[float]] = {}
+        with self.connect() as db:
+            for start in range(0, len(articles), 500):
+                chunk = articles[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                for article, blob in db.execute(
+                    f"SELECT article, vector FROM embeddings WHERE model=? AND article IN ({marks})",
+                    (model, *chunk),
+                ):
+                    out[article] = array("f", blob).tolist()
+        return out
+
+    def save_embeddings(self, model: str, vectors: dict[str, list[float]]) -> None:
+        now = time.time()
+        with self.connect() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO embeddings(article,model,vector,created) VALUES(?,?,?,?)",
+                [(a, model, array("f", v).tobytes(), now) for a, v in vectors.items()],
+            )
+
     def route(
         self,
         article: str,
         topics: list[tuple[str, str]],
         state: str | None,
-        shadow: list | None = None,
+        detail: dict | None = None,
     ) -> int:
         """Link *article* to each (topic, reason) and record the routing decision.
 
         A topic the article already belongs to keeps its existing row. With no
         *state* the decision stays open (routing will look at it again).
-        *shadow* records what AI routing would have done without acting on it.
+        *detail* records what shadow stages would have done, alongside it.
         """
         added = 0
         with self.connect() as db:
@@ -205,7 +228,7 @@ class ArticleStore:
                     (
                         article,
                         state,
-                        json.dumps({"routed": topics, "shadow": shadow or []}),
+                        json.dumps({"routed": topics, **(detail or {})}),
                         time.time(),
                     ),
                 )
@@ -480,12 +503,20 @@ class ArticleStore:
                 db.execute("DELETE FROM message_stories WHERE article=?", (article,))
                 db.execute("DELETE FROM topic_articles WHERE article=?", (article,))
                 db.execute("DELETE FROM routes WHERE article=?", (article,))
+                db.execute("DELETE FROM embeddings WHERE article=?", (article,))
                 db.execute("DELETE FROM articles WHERE id=?", (article,))
             db.execute(
                 "DELETE FROM outbox WHERE state='delivered' AND created<? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE outbox=outbox.id)",
                 (cutoff,),
             )
             db.execute("DELETE FROM runs WHERE started<?", (cutoff,))
+            # Embeddings are only needed while a story is fresh, except for
+            # stories with feedback (they describe what readers like).
+            db.execute(
+                """DELETE FROM embeddings WHERE created<?
+                AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.article=embeddings.article)""",
+                (time.time() - 14 * 86400,),
+            )
 
     def status(self) -> dict:
         with self.connect() as db:

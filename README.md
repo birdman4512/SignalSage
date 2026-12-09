@@ -92,12 +92,20 @@ Every site is listed once in [config/sources.yaml](config/sources.yaml) (private
 
 A topic with a `description` is **routed**: it also gets matching stories from every other source. After each collection, stories from the last `max_age_hours` (24) are offered to each routed topic:
 
-- a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost;
-- the rest go to Gemini at most every `interval_minutes` (60), `ai_batch_size` (40) headlines per call, within `max_ai_calls_per_day` (24, rolling). Gemini can only pick from the routed topics' names; it never sets a channel.
+1. **Keywords:** a topic keyword in the headline (or two in the excerpt) routes the story straight away, at no model cost.
+2. **Embeddings:** every `interval_minutes` (60), the rest are compared by meaning with each topic's description (`gemini_embedding_model`, up to 100 stories per call, on the embedding model's own quota). Similarity at or above `similarity_route` (0.80) routes; below `similarity_skip` (0.65) rules a topic out.
+3. **Gemini:** only the uncertain middle goes to the chat model, `ai_batch_size` (40) headlines per call, within `max_ai_calls_per_day` (24, rolling). It can only pick from the routed topics' names; it never sets a channel.
 
 A story is routed to at most `max_topics_per_story` (1) extra topics, and once posted in a channel it isn't posted there again. Topics without a description (Ham Radio, Solar, Government Advisories, SEQ Weather) only see their own sources. Whole-page sources and warnings set `share: false`.
 
-`digest.routing.ai` starts as `shadow`: Gemini decides but the bot only logs `Routing (shadow) would add ...`. Check those decisions in the logs, then set `ai: on`. `ai: off` keeps keyword routing only; `routing: false` turns routing off.
+Both model stages start in `shadow` mode (`digest.routing.embeddings` and `digest.routing.ai`): they decide and record, but only log, side by side:
+
+```text
+Routing (shadow) 'Home router flaw lets attackers in': AI → Vulnerability Alerts; embeddings → none (best 0.74); unsure: Vulnerability Alerts
+Routing embeddings: 212 stories, best similarity p50 0.58, p90 0.71, max 0.86
+```
+
+Watch those for a few days (`docker compose logs | grep Routing`), adjust the two thresholds to the similarity spread you see, then set `embeddings: on` and `ai: on` (in `config/config.local.yaml`). `off` disables a stage; `routing: false` turns routing off.
 
 ### Urgent stories
 

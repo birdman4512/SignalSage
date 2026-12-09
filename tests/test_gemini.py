@@ -207,3 +207,35 @@ async def test_transcribe_deletes_file_even_when_generation_fails(tmp_path):
     with pytest.raises(LLMRateLimitError):
         await _llm().transcribe(str(audio), "audio/mpeg")
     assert delete.called
+
+
+EMBED_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-embedding-001:batchEmbedContents"
+)
+
+
+@respx.mock
+async def test_embed_batches_texts_in_one_call():
+    route = respx.post(EMBED_URL).mock(
+        return_value=httpx.Response(
+            200, json={"embeddings": [{"values": [0.1, 0.2]}, {"values": [0.3, 0.4]}]}
+        )
+    )
+    llm = _llm()
+    llm._last_embed = -10.0  # no spacing wait in the test
+    assert await llm.embed(["a", "b"], dimensions=2) == [[0.1, 0.2], [0.3, 0.4]]
+    body = json.loads(route.calls[0].request.content)
+    assert [r["content"]["parts"][0]["text"] for r in body["requests"]] == ["a", "b"]
+    assert body["requests"][0]["outputDimensionality"] == 2
+    assert body["requests"][0]["model"] == "models/gemini-embedding-001"
+    assert route.calls[0].request.headers["x-goog-api-key"] == "k"
+
+
+@respx.mock
+async def test_embed_rejects_a_short_reply():
+    respx.post(EMBED_URL).mock(
+        return_value=httpx.Response(200, json={"embeddings": [{"values": [0.1]}]})
+    )
+    with pytest.raises(ValueError):
+        await _llm().embed(["a", "b"])

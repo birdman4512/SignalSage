@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -45,6 +45,13 @@ MIGRATIONS: dict[int, str] = {
     2: """
         CREATE TABLE IF NOT EXISTS routes (
             article TEXT PRIMARY KEY, state TEXT NOT NULL, topics TEXT, decided REAL NOT NULL);
+    """,
+    # Story embeddings (unit vectors, float32), kept briefly for routing and
+    # longer for stories with feedback.
+    3: """
+        CREATE TABLE IF NOT EXISTS embeddings (
+            article TEXT PRIMARY KEY, model TEXT NOT NULL, vector BLOB NOT NULL,
+            created REAL NOT NULL);
     """,
 }
 
