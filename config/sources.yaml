@@ -73,7 +73,7 @@ sources:
     topics: ["Cybersecurity News"]
   - name: "iTnews Security"  # Australian
     url: "https://www.itnews.com.au/RSS/rss.ashx?type=Category&ID=37"
-    topics: ["Cybersecurity News"]
+    topics: ["Cybersecurity News", "Breaches & Leaks"]
   - name: "Risky Bulletin"
     url: "https://news.risky.biz/rss/"
     topics: ["Cybersecurity News"]
@@ -82,7 +82,47 @@ sources:
     topics: ["Cybersecurity News"]
   - name: "Troy Hunt"
     url: "https://www.troyhunt.com/rss/"
-    topics: ["Cybersecurity News"]
+    topics: ["Cybersecurity News", "Breaches & Leaks"]
+
+  # ── Ransomware Leak Sites ───────────────────────────────────────
+  # Trackers that republish the victims extortion groups list on leak sites.
+  # `kind` picks the adapter (signalsage/digest/adapters.py); listings are
+  # stories with facts, not articles. Only Australian listings are offered to
+  # routing (share_when), so the rest never cost embeddings or model calls.
+  - name: "ransomware.live"
+    url: "https://www.ransomware.live/rss.xml"
+    kind: ransomware_live
+    topics: ["Ransomware Leak Sites"]
+    share_when: &leak_share {country: [AU], hints: ['\bAustralian?\b', '\bPty\.? Ltd\b', '\.au\b']}
+  - name: "RansomFeed"
+    url: "https://ransomfeed.it/rss-complete.php"
+    kind: ransomfeed
+    topics: ["Ransomware Leak Sites"]
+    share_when: *leak_share
+  - name: "RansomLook"
+    url: "https://www.ransomlook.io/api/recent"
+    kind: ransomlook
+    topics: ["Ransomware Leak Sites"]
+    share_when: *leak_share
+
+  # ── Breaches & Leaks ────────────────────────────────────────────
+  - name: "Have I Been Pwned latest breaches"  # verified breach datasets
+    url: "https://feeds.feedburner.com/HaveIBeenPwnedLatestBreaches"
+    topics: ["Breaches & Leaks"]
+  - name: "DataBreaches.net"
+    url: "https://databreaches.net/feed/"
+    topics: ["Breaches & Leaks"]
+  - name: "DataBreachToday"
+    url: "https://www.databreachtoday.com/rss-feeds"
+    topics: ["Breaches & Leaks"]
+  # oaic.gov.au/rss blocks cloud-provider IPs (403 from the production host), so
+  # Australia's privacy regulator is covered through news coverage of it instead.
+  - name: "OAIC in the news"
+    url: "https://news.google.com/rss/search?q=%28OAIC%20OR%20%22Information%20Commissioner%22%29%20%28breach%20OR%20privacy%29%20Australia%20when%3A7d&hl=en-AU&gl=AU&ceid=AU%3Aen"
+    topics: ["Breaches & Leaks"]
+  - name: "Australian breaches in the news"
+    url: "https://news.google.com/rss/search?q=%28%22data%20breach%22%20OR%20ransomware%20OR%20cyberattack%20OR%20%22cyber%20attack%22%29%20Australia%20when%3A2d&hl=en-AU&gl=AU&ceid=AU%3Aen"
+    topics: ["Breaches & Leaks"]
 
   # ── General News ────────────────────────────────────────────────
   - name: "ABC News"

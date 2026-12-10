@@ -19,6 +19,7 @@ from .auth import CommandAuth
 from .commands import (
     HELP_TEXT,
     Platform,
+    handle_breach_command,
     handle_digest_command,
     handle_osint_command,
     parse_command,
@@ -382,7 +383,7 @@ class DiscordBot(discord.Client):
         if cmd is not None:
             cmd_name, cmd_args = cmd
             user_id = message.author.id
-            if cmd_name in ("digest", "osint", "help", "?", "version"):
+            if cmd_name in ("digest", "osint", "breach", "help", "?", "version"):
                 if not self.auth.authorized_discord(user_id):
                     logger.info(
                         "Discord user %s denied command %r — not in allowlist",
@@ -407,6 +408,13 @@ class DiscordBot(discord.Client):
                 await handle_osint_command(
                     cmd_args,
                     self.ioc_processor,
+                    reply=message.channel.send,
+                    platform=Platform.DISCORD,
+                )
+            elif cmd_name == "breach":
+                await handle_breach_command(
+                    cmd_args,
+                    self.scheduler,
                     reply=message.channel.send,
                     platform=Platform.DISCORD,
                 )

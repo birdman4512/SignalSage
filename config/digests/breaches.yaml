@@ -1,0 +1,39 @@
+# One digest topic per file. See template.yaml.example for the full field reference.
+# Breach news: verified breach datasets (HIBP), breach reporting and Australia's
+# privacy regulator. Ransomware leak-site listings are not a digest: the `leaks`
+# watch in config.yaml alerts on those as they appear, in the same channel.
+name: "Breaches & Leaks"
+description: "Data breaches, ransomware attacks and data leaks hitting organisations, especially in Australia: who was hit, what data was taken, and breach notifications."
+tags: [breaches, breach, leaks]   # !digest breaches
+schedule: "0 7,10,13,16 * * *"    # every three hours through the working day
+top_stories_count: 5
+keywords:
+  - "data breach"
+  - "breach"
+  - "ransomware"
+  - "leak"
+  - "leaked"
+  - "stolen data"
+  - "extortion"
+  - "hacked"
+  - "cyberattack"
+  - "cyber attack"
+  - "cyber-attack"
+  - "compromised"
+  - "exposed"
+exclude_keywords: ["webinar", "sponsored"]
+# Also sent to the urgent channel (digest.urgent) at once, if the story is
+# relevant and also names one of these. Scale words, so routine breaches wait
+# for the digest.
+alert_keywords:
+  - "million customers"
+  - "millions of customers"
+  - "million Australians"
+  - "Australians affected"
+  - "customers affected"
+  - "patient data"
+  - "Medicare"
+  - "tax file numbers"
+  - "passport numbers"
+digest_channel: "${BREACHES_CHANNEL:-#breaches}"
+# Sources: config/sources.yaml (topics: ["Breaches & Leaks"]).

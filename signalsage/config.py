@@ -173,6 +173,63 @@ def _post_mode(value: Any, path: str) -> None:
         raise ConfigError(f"{path} must be one of: {', '.join(POST_MODES)}")
 
 
+def _validate_criteria(value: Any, path: str) -> None:
+    """``{fact: [allowed values], hints: [regex, ...]}`` (topic filter, share_when)."""
+    if not isinstance(value, dict) or not value:
+        raise ConfigError(f"{path} must be a mapping of fact names to allowed values")
+    for key, allowed in value.items():
+        if key == "hints":
+            if not isinstance(allowed, list):
+                raise ConfigError(f"{path}.hints must be a list of regular expressions")
+            for hint in allowed:
+                try:
+                    re.compile(str(hint))
+                except re.error as exc:
+                    raise ConfigError(
+                        f"{path}.hints has an invalid pattern {hint!r}: {exc}"
+                    ) from exc
+        elif not isinstance(allowed, (list, str, int)) or isinstance(allowed, bool):
+            raise ConfigError(f"{path}.{key} must be a value or a list of values")
+
+
+def _validate_source_kind(source: dict, path: str) -> None:
+    from signalsage.digest.adapters import ADAPTERS
+
+    kind = source.get("kind")
+    if kind is not None and str(kind) not in ADAPTERS:
+        raise ConfigError(f"{path}.kind must be one of: {', '.join(sorted(ADAPTERS))}")
+    if "share_when" in source:
+        _validate_criteria(source["share_when"], f"{path}.share_when")
+
+
+def _validate_stage_options(topic: dict, path: str) -> None:
+    from signalsage.digest.enrichers import ENRICHERS
+    from signalsage.digest.stages import STAGES, SUMMARY_MODES
+
+    if "filter" in topic:
+        _validate_criteria(topic["filter"], f"{path}.filter")
+    enrich = topic.get("enrich")
+    if enrich is not None:
+        if not isinstance(enrich, list) or any(str(e) not in ENRICHERS for e in enrich):
+            raise ConfigError(
+                f"{path}.enrich must list enrichers from: {', '.join(sorted(ENRICHERS))}"
+            )
+    mode = topic.get("summarize")
+    if mode is not None and str(mode).strip().lower() not in SUMMARY_MODES:
+        raise ConfigError(f"{path}.summarize must be one of: {', '.join(SUMMARY_MODES)}")
+    stages = topic.get("stages")
+    if stages is not None:
+        if not isinstance(stages, list) or not stages or any(str(s) not in STAGES for s in stages):
+            raise ConfigError(f"{path}.stages must list stages from: {', '.join(STAGES)}")
+    for key in ("urgent_keywords", "alert_keywords"):
+        if not isinstance(topic.get(key) or [], list):
+            raise ConfigError(f"{path}.{key} must be a list")
+    if "repost_window_hours" in topic:
+        _positive_number(
+            topic["repost_window_hours"], f"{path}.repost_window_hours", allow_zero=True
+        )
+
+
 def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
     """Validate topic definitions, including source URLs and cron expressions."""
     topics = watchlist.get("topics", [])
@@ -204,7 +261,9 @@ def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
                     raise ConfigError(
                         f"{path}.sources[{source_index}].link_pattern is invalid: {exc}"
                     ) from exc
+            _validate_source_kind(source, f"{path}.sources[{source_index}]")
         _post_mode(topic.get("post_mode"), f"{path}.post_mode")
+        _validate_stage_options(topic, path)
         if "digest_channel" in topic:
             _validate_digest_channel(topic.get("digest_channel"), f"{path}.digest_channel")
         description = topic.get("description")
@@ -232,6 +291,7 @@ def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
                 raise ConfigError(f"{path}.topics names an unknown topic: {topic_name}")
         if "share" in source and not isinstance(source["share"], bool):
             raise ConfigError(f"{path}.share must be true or false")
+        _validate_source_kind(source, path)
         pattern = source.get("link_pattern")
         if pattern is not None:
             try:

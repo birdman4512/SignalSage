@@ -16,6 +16,15 @@ exclude_keywords: ["sponsored"]
 #   minimum_score: 2.5
 # alert_keywords: ["severe geomagnetic storm"]  # extra words for the urgent route (digest.urgent)
 # urgent: false                  # never send this topic's stories to the urgent channel
+# Stages (signalsage/digest/stages.py) — all optional:
+# filter:                        # facts criteria; stories without the fact match on hints
+#   country: [AU]
+#   hints: ['\bAustralian?\b', '\.au\b']
+# enrich: [cves, hibp_domain]    # default [cves]
+# summarize: auto                # auto | llm | facts (facts: no model call)
+# repost_window_hours: 24        # default digest.repost_window_hours
+# urgent_keywords: ["hospital"]  # also send matches to digest.urgent.channel
+# stages: [dedupe, filter, score, alert, cluster, select, summarize, headlines, enqueue]
 # Sources: list them here, or in config/sources.yaml (the central list) with
 # `topics: ["My Custom Topic"]`. Either way they're shared with routing unless
 # the source sets `share: false`.
@@ -24,6 +33,11 @@ sources:
     url: "https://example.com/feed.xml"
   # A site without RSS: each link on the page whose URL matches the regex
   # becomes a story. Dates in the URL (20240415) skip old ones on first import.
+  # A source with a parser of its own (signalsage/digest/adapters.py):
+  # - name: "RansomFeed"
+  #   url: "https://ransomfeed.it/rss-complete.php"
+  #   kind: ransomfeed
+  #   share_when: {country: [AU]}  # only these are offered to routing
   # - name: "Report index"
   #   url: "https://example.com/reports/"
   #   link_pattern: "/reports/\\d{8}"

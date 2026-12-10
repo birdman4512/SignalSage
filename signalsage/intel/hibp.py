@@ -1,6 +1,7 @@
-"""Have I Been Pwned provider — email breach lookups."""
+"""Have I Been Pwned provider: email breach lookups (key) and domain breaches (no key)."""
 
 import logging
+from urllib.parse import quote
 
 import httpx
 
@@ -16,10 +17,18 @@ _USER_AGENT = "SignalSage-ThreatIntel/1.0"
 
 class HIBPProvider(BaseProvider):
     name = "HIBP"
-    supported_types = [IOCType.EMAIL]
-    requires_key = True
+    supported_types = [IOCType.EMAIL, IOCType.DOMAIN]
+    # Email lookups need a paid key; the domain breach list is public.
+    requires_key = False
+
+    def supports(self, ioc_type: IOCType) -> bool:
+        if ioc_type == IOCType.EMAIL:
+            return bool(self.api_key)
+        return ioc_type == IOCType.DOMAIN
 
     async def lookup(self, ioc: IOC) -> IntelResult | None:
+        if ioc.type == IOCType.DOMAIN:
+            return await self._lookup_domain(ioc)
         url = f"{_BASE}/breachedaccount/{ioc.value}"
         headers = {
             "hibp-api-key": self.api_key,
@@ -105,4 +114,59 @@ class HIBPProvider(BaseProvider):
                 "data_classes": sorted(data_classes),
             },
             report_url=f"https://haveibeenpwned.com/account/{ioc.value}",
+        )
+
+    async def _lookup_domain(self, ioc: IOC) -> IntelResult | None:
+        """Breaches HIBP holds for an organisation's domain.
+
+        A breached organisation is a victim, not a threat, so this never sets a
+        verdict; and a domain with no breaches returns nothing, rather than a
+        "none found" line on every domain posted in chat.
+        """
+        try:
+            async with self._http() as client:
+                resp = await client.get(
+                    f"{_BASE}/breaches",
+                    params={"domain": ioc.value.lower()},
+                    headers={"user-agent": _USER_AGENT},
+                )
+                if resp.status_code == 404:
+                    return None
+                if err := self._check_status(resp, ioc):
+                    return err
+                breaches: list[dict] = resp.json() or []
+        except httpx.TimeoutException:
+            return self._error(ioc, "Request timed out")
+        except Exception as exc:
+            logger.exception("HIBP domain lookup failed for %s", ioc.value)
+            return self._error(ioc, str(exc))
+        if not breaches:
+            return None
+        breaches.sort(key=lambda b: b.get("BreachDate", ""), reverse=True)
+        parts = []
+        for b in breaches[:3]:
+            count = b.get("PwnCount")
+            size = f", {count:,} accounts" if isinstance(count, int) else ""
+            parts.append(f"{b.get('Title') or b.get('Name')} ({b.get('BreachDate', '?')}{size})")
+        total = len(breaches)
+        summary = f"Domain breached {total} time{'s' if total != 1 else ''}: {'; '.join(parts)}"
+        if total > 3:
+            summary += f" +{total - 3} more"
+        return IntelResult(
+            provider=self.name,
+            ioc_value=ioc.value,
+            ioc_type=ioc.type,
+            summary=summary,
+            details={
+                "breaches": [
+                    {
+                        "name": b.get("Name"),
+                        "date": b.get("BreachDate", ""),
+                        "accounts": b.get("PwnCount"),
+                        "data_classes": b.get("DataClasses", []),
+                    }
+                    for b in breaches[:10]
+                ]
+            },
+            report_url=f"https://haveibeenpwned.com/Breach/{quote(str(breaches[0].get('Name', '')))}",
         )
