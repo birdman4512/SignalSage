@@ -60,9 +60,9 @@ def test_parse_command_slack_mention_no_command():
 
 def test_parse_command_slack_autolinked_domain_arg():
     # Slack wraps typed domains as <http://domain|domain> — display text is extracted
-    assert parse_command("!osint domain <http://quirkyit.com.au|quirkyit.com.au>") == (
+    assert parse_command("!osint domain <http://example.com.au|example.com.au>") == (
         "osint",
-        ["domain", "quirkyit.com.au"],
+        ["domain", "example.com.au"],
     )
 
 
@@ -315,7 +315,7 @@ async def test_parse_command_preserves_quoted_multiword_arg():
 
 
 def test_normalize_domain_strips_https():
-    assert _normalize_value("domain", "https://quirkyit.com.au") == "quirkyit.com.au"
+    assert _normalize_value("domain", "https://example.com.au") == "example.com.au"
 
 
 def test_normalize_domain_strips_http():
@@ -327,7 +327,7 @@ def test_normalize_domain_strips_path():
 
 
 def test_normalize_domain_bare_unchanged():
-    assert _normalize_value("domain", "quirkyit.com.au") == "quirkyit.com.au"
+    assert _normalize_value("domain", "example.com.au") == "example.com.au"
 
 
 def test_normalize_ip_strips_scheme():
