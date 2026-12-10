@@ -1,12 +1,13 @@
-"""Certificate transparency: crt.sh, falling back to SSLMate Cert Spotter.
+"""Certificate transparency: SSLMate Cert Spotter, falling back to crt.sh.
 
-Both are free and need no key. crt.sh has the fullest index but is often
-overloaded: measured from the VM and a home connection, its JSON API answered
-the same subdomain query in 1 s, 35 s, or not at all, and returned 502 or 404
-(its own query timeout) for a third of requests. So crt.sh gets a short time
-limit and Cert Spotter answers when it can't. Cert Spotter allows a few
-subdomain queries an hour without a key; an optional free key
-(``intel.providers.crtsh.api_key``) raises that.
+Both are free. Cert Spotter goes first because it's the reliable one: in
+repeated tests it answered every query in 1-10 s, with each certificate listed
+once. crt.sh, measured from the VM and a home connection, answered the same
+query in 1 s, 35 s or not at all, returned 502 or 404 (its own query timeout)
+for a third of requests, and lists each certificate twice (pre-certificate and
+final; deduplicated here by serial number). It answers when Cert Spotter can't,
+mostly when Cert Spotter's anonymous limit (10 subdomain queries) is used up;
+an optional free key (``intel.providers.crtsh.api_key``) lifts that.
 
 Both are asked for current (unexpired) certificates only, which keeps
 responses small; domain age comes from the WHOIS provider.
@@ -31,22 +32,22 @@ _CRTSH_TIMEOUT = 8.0
 
 
 class CRTShProvider(BaseProvider):
-    name = "crt.sh"
+    name = "Cert Transparency"
     supported_types = [IOCType.DOMAIN]
     requires_key = False  # api_key, when set, is a Cert Spotter key
 
     async def lookup(self, ioc: IOC) -> IntelResult | None:
         try:
-            names, more = await self._crtsh(ioc.value), False
-            source = "crt.sh"
+            names, more = await self._certspotter(ioc.value)
+            source = "Cert Spotter"
         except Exception as exc:
             reason = _reason(exc)
-            logger.info("crt.sh unavailable for %s (%s); trying Cert Spotter", ioc.value, reason)
+            logger.info("Cert Spotter unavailable for %s (%s); trying crt.sh", ioc.value, reason)
             try:
-                names, more = await self._certspotter(ioc.value)
-                source = "Cert Spotter"
+                names, more = await self._crtsh(ioc.value), False
+                source = "crt.sh"
             except Exception as fallback:
-                return self._error(ioc, f"crt.sh {reason}; Cert Spotter {_reason(fallback)}")
+                return self._error(ioc, f"Cert Spotter {reason}; crt.sh {_reason(fallback)}")
         return _result(self.name, ioc, names, source, more)
 
     async def _crtsh(self, domain: str) -> list[tuple[list[str], str]]:
@@ -56,9 +57,15 @@ class CRTShProvider(BaseProvider):
         if resp.status_code != 200:
             # 404 and 502 are how crt.sh reports its own query timing out.
             raise _Unavailable(f"HTTP {resp.status_code}")
+        # One entry per log record: a pre-certificate and its final certificate
+        # share a serial number, so keep one of each.
+        unique: dict[str, dict] = {}
+        for entry in resp.json():
+            serial = str(entry.get("serial_number") or entry.get("id"))
+            unique.setdefault(serial, entry)
         return [
             (str(e.get("name_value", "")).splitlines(), str(e.get("not_before", "")))
-            for e in resp.json()
+            for e in unique.values()
         ]
 
     async def _certspotter(self, domain: str) -> tuple[list[tuple[list[str], str]], bool]:

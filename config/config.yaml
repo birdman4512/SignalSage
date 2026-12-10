@@ -64,8 +64,8 @@ intel:
       # api_key: ${URLSCAN_API_KEY}   # optional — lifts rate limits
     crtsh:
       enabled: true
-      # crt.sh, falling back to Cert Spotter when crt.sh is overloaded. A free
-      # Cert Spotter key (sslmate.com/certspotter) lifts its hourly limit.
+      # Certificate transparency: Cert Spotter, falling back to crt.sh. A free
+      # Cert Spotter key (sslmate.com/certspotter) lifts its anonymous limit.
       api_key: ${CERTSPOTTER_API_KEY:-}
     whois_age:
       enabled: true
