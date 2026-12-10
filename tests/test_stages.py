@@ -324,6 +324,25 @@ async def test_watch_topic_urgent_keywords_join_the_urgent_route(tmp_path):
     assert sent == []
 
 
+async def test_leak_urgent_keywords_also_match_the_victim_domain(tmp_path):
+    pipeline, store, sent = make(tmp_path, {"urgent": {"channel": "#general", "max_per_day": 10}})
+    ingest_trackers(
+        store,
+        look=[
+            ("akira", "Acme Services Pty Ltd", "acme.gov.au published files", NOW),
+            ("akira", "Widget Co Pty Ltd", "widgetco.com.au published files", NOW),
+        ],
+    )
+    topic = {**LEAKS, "urgent_keywords": ["Gov"]}
+    scheduler = DigestScheduler.__new__(DigestScheduler)
+    scheduler.pipeline, scheduler.store, scheduler._topics = pipeline, store, [topic]
+    scheduler._in_active_hours = lambda: True
+    await scheduler._urgent_pass()
+    assert [(c, s["items"][0]["headline"]) for c, s, _ in sent] == [
+        ("#general", "Acme Services Pty Ltd listed by akira")
+    ]
+
+
 # ---------------------------------------------------------------- !breach
 
 
@@ -367,6 +386,9 @@ def test_stage_options_and_source_kinds_are_validated():
         ({"summarize": "poem"}, "summarize"),
         ({"stages": ["dedupe", "teleport"]}, "stages"),
         ({"repost_window_hours": -1}, "repost_window_hours"),
+        ({"alert_min_affected": 0}, "alert_min_affected"),
+        ({"alert_min_affected": "lots"}, "alert_min_affected"),
+        ({"alert_min_affected": True}, "alert_min_affected"),
         ({"sources": [{**RL, "kind": "breachforums"}]}, "kind"),
         ({"sources": [{**RL, "share_when": {"hints": "x"}}]}, "share_when"),
     ):

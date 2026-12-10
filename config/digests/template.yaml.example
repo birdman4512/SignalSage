@@ -15,6 +15,7 @@ exclude_keywords: ["sponsored"]
 #   products: ["Linux"]
 #   minimum_score: 2.5
 # alert_keywords: ["severe geomagnetic storm"]  # extra words for the urgent route (digest.urgent)
+# alert_min_affected: 1000000  # also urgent: a story stating this many affected people or records
 # urgent: false                  # never send this topic's stories to the urgent channel
 # Stages (signalsage/digest/stages.py) — all optional:
 # filter:                        # facts criteria; stories without the fact match on hints

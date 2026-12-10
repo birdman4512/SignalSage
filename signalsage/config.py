@@ -228,6 +228,10 @@ def _validate_stage_options(topic: dict, path: str) -> None:
         _positive_number(
             topic["repost_window_hours"], f"{path}.repost_window_hours", allow_zero=True
         )
+    if "alert_min_affected" in topic:
+        value = topic["alert_min_affected"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ConfigError(f"{path}.alert_min_affected must be a positive whole number")
 
 
 def validate_digests(watchlist: dict, timezone: str = "UTC") -> dict:
