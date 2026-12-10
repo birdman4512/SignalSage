@@ -1,5 +1,7 @@
 """Tests for the IOC extractor."""
 
+import pytest
+
 from signalsage.ioc.extractor import extract
 from signalsage.ioc.models import IOCType
 
@@ -169,3 +171,35 @@ def test_no_duplicates():
     iocs = extract("IP 8.8.8.8 contacted 8.8.8.8 again")
     ip_iocs = [i for i in iocs if i.value == "8.8.8.8"]
     assert len(ip_iocs) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Slack auto-links a typed domain: one domain IOC, whatever its case.
+        ("<http://Quirkyit.com.au|Quirkyit.com.au>", [("domain", "quirkyit.com.au")]),
+        ("<http://quirkyit.com.au/|quirkyit.com.au>", [("domain", "quirkyit.com.au")]),
+        # A link written with a scheme, or with a path, stays a URL.
+        (
+            "<https://quirkyit.com.au>",
+            [("url", "https://quirkyit.com.au"), ("domain", "quirkyit.com.au")],
+        ),
+        (
+            "<http://quirkyit.com.au/login|quirkyit.com.au/login>",
+            [("url", "http://quirkyit.com.au/login"), ("domain", "quirkyit.com.au")],
+        ),
+        # A label is display text, never a second IOC.
+        (
+            "<https://www.quirkyit.com.au/a|quirkyit.com.au>",
+            [("url", "https://www.quirkyit.com.au/a"), ("domain", "www.quirkyit.com.au")],
+        ),
+        ("<mailto:bob@quirkyit.com.au|bob@quirkyit.com.au>", [("email", "bob@quirkyit.com.au")]),
+        # Hosts are case-insensitive; paths are not.
+        (
+            "http://Quirkyit.com.au/Path",
+            [("url", "http://quirkyit.com.au/Path"), ("domain", "quirkyit.com.au")],
+        ),
+    ],
+)
+def test_slack_links_give_one_ioc_per_thing_typed(text, expected):
+    assert [(i.type.value, i.value) for i in extract(text)] == expected

@@ -147,10 +147,41 @@ def _is_benign_domain(domain: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+# Slack link markup: <https://x.test/a|label>, <https://x.test>, <mailto:a@x.test|a@x.test>
+_CHAT_LINK_RE = re.compile(r"<((?:https?|mailto):[^|>\s]+)(?:\|([^>]*))?>", re.IGNORECASE)
+
+
+def _unwrap_chat_link(m: re.Match) -> str:
+    """What the person typed, rather than Slack's markup around it.
+
+    Slack turns a bare domain into ``<http://example.org|example.org>``: that's
+    a domain, not a URL (and the label would otherwise count as a second IOC).
+    A link with a path, or one the person wrote with a scheme, stays a URL.
+    """
+    target, label = m.group(1), (m.group(2) or "").strip()
+    if target.lower().startswith("mailto:"):
+        return f" {label or target[7:]} "
+    bare = re.sub(r"^https?://", "", target, flags=re.IGNORECASE).rstrip("/")
+    if label and label.lower() == bare.lower() and "/" not in bare:
+        return f" {label} "
+    return f" {target} "
+
+
+def _lower_host(url: str) -> str:
+    """Hostnames are case-insensitive: ``http://Example.org/A`` -> ``http://example.org/A``."""
+    return re.sub(
+        r"^([a-z]+://)?([^/?#]+)",
+        lambda m: (m.group(1) or "").lower() + m.group(2).lower(),
+        url,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+
+
 def extract(text: str) -> list[IOC]:
     """Extract IOCs from text, handling defanging and filtering benign values."""
-    # Strip code blocks first
-    clean = _CODE_BLOCK_RE.sub(" ", text)
+    # Strip code blocks first, then chat link markup
+    clean = _CHAT_LINK_RE.sub(_unwrap_chat_link, _CODE_BLOCK_RE.sub(" ", text))
 
     iocs: list[IOC] = []
     used_spans: list[tuple[int, int]] = []
@@ -191,7 +222,7 @@ def extract(text: str) -> list[IOC]:
         if _span_used(m):
             continue
         raw = m.group(0)
-        url = _refang(raw).rstrip(".,;)")
+        url = _lower_host(_refang(raw).rstrip(".,;)"))
         if len(url) < 10:
             continue
         _mark(m)
@@ -202,10 +233,7 @@ def extract(text: str) -> list[IOC]:
             ext = tldextract.extract(url)
             if ext.domain and ext.suffix:
                 domain = f"{ext.domain}.{ext.suffix}"
-                if ext.subdomain:
-                    full = f"{ext.subdomain}.{domain}"
-                else:
-                    full = domain
+                full = (f"{ext.subdomain}.{domain}" if ext.subdomain else domain).lower()
                 if not _is_benign_domain(full):
                     _add(full, IOCType.DOMAIN, raw)
         except Exception:
