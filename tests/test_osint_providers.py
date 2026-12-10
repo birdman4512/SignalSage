@@ -3,7 +3,9 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 from signalsage.intel.circl_pdns import CIRCLPDNSProvider
 from signalsage.intel.crtsh import CRTShProvider
@@ -30,63 +32,104 @@ def _mock_response(status: int, body) -> MagicMock:
 # ---------------------------------------------------------------------------
 
 
+CRTSH = "https://crt.sh/"
+CERTSPOTTER = "https://api.certspotter.com/v1/issuances"
+DOMAIN = IOC(value="example.com", type=IOCType.DOMAIN)
+
+
 @pytest.fixture
 def crtsh():
     return CRTShProvider()
 
 
+@respx.mock
 async def test_crtsh_no_certs(crtsh):
-    ioc = IOC(value="example.com", type=IOCType.DOMAIN)
-    with patch("httpx.AsyncClient") as mock_cls:
-        mock_cls.return_value.__aenter__.return_value.get = AsyncMock(
-            return_value=_mock_response(200, [])
-        )
-        result = await crtsh.lookup(ioc)
-    assert result is not None
-    assert "No certificates" in result.summary
+    route = respx.get(CRTSH).mock(return_value=httpx.Response(200, json=[]))
+    result = await crtsh.lookup(DOMAIN)
+    assert result is not None and result.error is None
+    assert "No current certificates" in result.summary
+    # Current certificates only: small responses, quicker answers.
+    assert route.calls[0].request.url.params["exclude"] == "expired"
 
 
+@respx.mock
 async def test_crtsh_returns_subdomains(crtsh):
     entries = [
-        {"name_value": "mail.example.com\nwww.example.com", "not_before": "2020-01-01T00:00:00Z"},
-        {"name_value": "api.example.com", "not_before": "2021-06-01T00:00:00Z"},
+        {"name_value": "mail.example.com\nwww.example.com", "not_before": "2020-01-01T00:00:00"},
+        {"name_value": "api.example.com", "not_before": "2021-06-01T00:00:00"},
     ]
-    ioc = IOC(value="example.com", type=IOCType.DOMAIN)
-    with patch("httpx.AsyncClient") as mock_cls:
-        mock_cls.return_value.__aenter__.return_value.get = AsyncMock(
-            return_value=_mock_response(200, entries)
-        )
-        result = await crtsh.lookup(ioc)
+    respx.get(CRTSH).mock(return_value=httpx.Response(200, json=entries))
+    result = await crtsh.lookup(DOMAIN)
     assert result is not None
-    assert "2 certs" in result.summary
+    assert "2 current certs" in result.summary and "(via crt.sh)" in result.summary
     assert result.details["total_certs"] == 2
     assert "mail.example.com" in result.details["subdomains"]
+    assert result.details["first_seen"].startswith("2020-01-01")
 
 
+@respx.mock
 async def test_crtsh_flags_wildcard(crtsh):
-    entries = [{"name_value": "*.example.com", "not_before": "2023-01-01T00:00:00Z"}]
-    ioc = IOC(value="example.com", type=IOCType.DOMAIN)
-    with patch("httpx.AsyncClient") as mock_cls:
-        mock_cls.return_value.__aenter__.return_value.get = AsyncMock(
-            return_value=_mock_response(200, entries)
-        )
-        result = await crtsh.lookup(ioc)
+    entries = [{"name_value": "*.example.com", "not_before": "2023-01-01T00:00:00"}]
+    respx.get(CRTSH).mock(return_value=httpx.Response(200, json=entries))
+    result = await crtsh.lookup(DOMAIN)
     assert result is not None
     assert result.details["has_wildcard"] is True
     assert "Wildcard" in result.summary
 
 
-async def test_crtsh_timeout_returns_error(crtsh):
-    import httpx
-
-    ioc = IOC(value="example.com", type=IOCType.DOMAIN)
-    with patch("httpx.AsyncClient") as mock_cls:
-        mock_cls.return_value.__aenter__.return_value.get = AsyncMock(
-            side_effect=httpx.TimeoutException("timeout")
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.Response(502), httpx.Response(404), httpx.TimeoutException("slow")],
+)
+@respx.mock
+async def test_crtsh_falls_back_to_certspotter(crtsh, failure):
+    if isinstance(failure, Exception):
+        respx.get(CRTSH).mock(side_effect=failure)
+    else:
+        respx.get(CRTSH).mock(return_value=failure)
+    spotter = respx.get(CERTSPOTTER).mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Link": '<https://api.certspotter.com/v1/issuances?after=9>; rel="next"'},
+            json=[
+                {
+                    "dns_names": ["example.com", "*.example.com"],
+                    "not_before": "2026-11-09T00:00:00Z",
+                },
+                {"dns_names": ["vpn.example.com"], "not_before": "2026-10-01T00:00:00Z"},
+            ],
         )
-        result = await crtsh.lookup(ioc)
+    )
+    result = await crtsh.lookup(DOMAIN)
+    assert result is not None and result.error is None
+    assert result.details["source"] == "Cert Spotter"
+    assert result.details["subdomains"] == ["vpn.example.com"]
+    assert result.details["has_wildcard"] is True
+    assert "(via Cert Spotter)" in result.summary
+    assert result.summary.startswith("2+ current certs")  # more pages follow
+    params = spotter.calls[0].request.url.params
+    assert params["domain"] == "example.com" and params["include_subdomains"] == "true"
+    assert "authorization" not in spotter.calls[0].request.headers
+
+
+@respx.mock
+async def test_crtsh_reports_both_failures():
+    respx.get(CRTSH).mock(side_effect=httpx.TimeoutException("slow"))
+    respx.get(CERTSPOTTER).mock(return_value=httpx.Response(429))
+    result = await CRTShProvider().lookup(DOMAIN)
     assert result is not None
-    assert result.error is not None
+    assert (
+        result.error == "crt.sh timed out; Cert Spotter rate limited (an API key raises the limit)"
+    )
+
+
+@respx.mock
+async def test_certspotter_key_is_sent_when_configured():
+    respx.get(CRTSH).mock(return_value=httpx.Response(502))
+    spotter = respx.get(CERTSPOTTER).mock(return_value=httpx.Response(200, json=[]))
+    result = await CRTShProvider(api_key="k123").lookup(DOMAIN)
+    assert result is not None and result.error is None
+    assert spotter.calls[0].request.headers["authorization"] == "Bearer k123"
 
 
 # ---------------------------------------------------------------------------

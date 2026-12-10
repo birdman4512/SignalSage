@@ -217,7 +217,7 @@ The `!osint` commands use these additional providers:
 
 | Provider | Key required? | Notes | Sign up |
 |---|---|---|---|
-| **crt.sh** | No | Cert transparency for `!osint domain` | automatic |
+| **crt.sh** | No | Cert transparency for `!osint domain`; falls back to Cert Spotter when crt.sh is overloaded (optional `CERTSPOTTER_API_KEY` lifts its hourly limit) | automatic |
 | **WHOIS Age** | Optional (`WHOISXML_API_KEY`) | Falls back to free RDAP | [whoisxmlapi.com](https://whoisxmlapi.com/) |
 | **CIRCL PDNS** | Yes (`CIRCL_PDNS_KEY`) | Format `user:password`. Used by `!osint domain` and `!osint ip`. | [circl.lu/services/passive-dns/](https://www.circl.lu/services/passive-dns/) |
 | **HIBP** | Yes (`HIBP_API_KEY`) | ~$3.50/month. Used by `!osint email`. | [haveibeenpwned.com/API/Key](https://haveibeenpwned.com/API/Key) |
