@@ -214,8 +214,9 @@ class DigestScheduler:
 
         A story qualifies when it passes its topic's normal relevance selection
         AND contains an alert keyword (``digest.urgent.alert_keywords`` plus the
-        topic's own ``alert_keywords``). Watch-mode topics run their own checks;
-        a topic opts out with ``urgent: false``. At most ``max_per_day`` stories
+        topic's own ``alert_keywords`` and ``urgent_keywords``). Watch-mode topics
+        post their own alerts, and join only with their ``urgent_keywords``
+        (e.g. leak listings naming a hospital); a topic opts out with ``urgent: false``. At most ``max_per_day`` stories
         in any 24 hours; beyond that they wait for their normal digest. Quiet
         hours skip the pass, so overnight stories are checked in the morning.
         """
@@ -227,9 +228,14 @@ class DigestScheduler:
         cap = int(cfg.get("max_per_day", 10))
         destinations = [d for d, _, _ in self.pipeline.destinations({"digest_channel": channel})]
         for topic in self._topics:
-            if topic.get("watch_mode") or topic.get("urgent") is False:
+            if topic.get("urgent") is False:
                 continue
-            terms = list(dict.fromkeys([*base, *(topic.get("alert_keywords") or [])]))
+            own = list(topic.get("urgent_keywords") or [])
+            if topic.get("watch_mode"):
+                # Its alert_keywords trigger its own alerts, not this route.
+                terms = own
+            else:
+                terms = list(dict.fromkeys([*base, *(topic.get("alert_keywords") or []), *own]))
             if not terms:
                 continue
             since = time.time() - 86400

@@ -128,7 +128,13 @@ def fingerprint(value) -> str:
 def article_identity(item: dict) -> tuple[str, str]:
     """Identity is stable; content revisions get a separate version."""
     url = canonical_url(str(item.get("link") or ""))
-    identity = url or f"{item.get('source_url', '')}:{item.get('guid') or item.get('title', '')}"
+    # A source adapter can name the story itself (e.g. "leak:repco"), so several
+    # trackers' listings of one victim are versions of one story, not three.
+    identity = (
+        str(item.get("identity_key") or "")
+        or url
+        or f"{item.get('source_url', '')}:{item.get('guid') or item.get('title', '')}"
+    )
     content = re.sub(r"\s+", " ", f"{item.get('title', '')} {item.get('summary', '')}").strip()
     return fingerprint(identity), fingerprint(content)
 

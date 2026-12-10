@@ -20,6 +20,7 @@ from .auth import CommandAuth
 from .commands import (
     HELP_TEXT,
     Platform,
+    handle_breach_command,
     handle_digest_command,
     handle_osint_command,
     parse_command,
@@ -142,7 +143,7 @@ class SlackBot:
             if cmd is not None:
                 cmd_name, cmd_args = cmd
                 user_id = event.get("user", "") or ""
-                if cmd_name in ("digest", "osint", "help", "?", "version"):
+                if cmd_name in ("digest", "osint", "breach", "help", "?", "version"):
                     if not self.auth.authorized_slack(user_id):
                         logger.info(
                             "Slack user %s denied command %r — not in allowlist",
@@ -167,6 +168,13 @@ class SlackBot:
                     await handle_osint_command(
                         cmd_args,
                         self.ioc_processor,
+                        reply=lambda msg: say(text=msg),
+                        platform=Platform.SLACK,
+                    )
+                elif cmd_name == "breach":
+                    await handle_breach_command(
+                        cmd_args,
+                        self.scheduler,
                         reply=lambda msg: say(text=msg),
                         platform=Platform.SLACK,
                     )
@@ -227,7 +235,7 @@ class SlackBot:
             cmd = parse_command(text)
             if cmd is not None:
                 cmd_name, cmd_args = cmd
-                if cmd_name in ("digest", "osint", "help", "?", "version"):
+                if cmd_name in ("digest", "osint", "breach", "help", "?", "version"):
                     if not self.auth.authorized_slack(user_id):
                         logger.info(
                             "Slack user %s denied @mention command %r — not in allowlist",
@@ -253,6 +261,14 @@ class SlackBot:
                     await handle_osint_command(
                         cmd_args,
                         self.ioc_processor,
+                        reply=lambda msg: say(text=msg),
+                        platform=Platform.SLACK,
+                    )
+                    return
+                if cmd_name == "breach":
+                    await handle_breach_command(
+                        cmd_args,
+                        self.scheduler,
                         reply=lambda msg: say(text=msg),
                         platform=Platform.SLACK,
                     )

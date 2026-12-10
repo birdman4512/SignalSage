@@ -46,6 +46,12 @@ HELP_TEXT = """\
 • `!osint ip <address>` — passive DNS lookup for an IP address
 • `!osint asn <AS1234>` — BGPView ASN lookup (prefixes, IP ranges, org info)
 
+*Leak sites & breaches*
+• `!breach recent` — latest leak-site listings for watched countries (e.g. Australia)
+• `!breach <name>` — search collected ransomware leak-site listings by victim name
+• `!breach <domain>` — the same, plus breaches Have I Been Pwned holds for the domain
+• `!breach status` — trackers, listings collected and last poll
+
 *Bot*
 • `!version` — show the running version, commit and uptime
 • `!help` — show this reference
@@ -468,4 +474,145 @@ async def handle_osint_command(
             if result.report_url:
                 line += f"  ·  {_link(result.report_url, 'View report')}"
             lines.append(line)
+    await reply("\n".join(lines))
+
+
+_BREACH_USAGE = (
+    "Usage:\n"
+    "• `!breach recent` — latest leak-site listings posted (watched countries)\n"
+    "• `!breach <name>` — search leak-site listings by victim name\n"
+    "• `!breach <domain>` — the same, plus Have I Been Pwned breaches for the domain\n"
+    "• `!breach status` — listings collected per tracker\n"
+)
+
+_DOMAIN_RE = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}$", re.IGNORECASE)
+
+
+def _plain(text: str) -> str:
+    """Names from criminal leak sites: no markup, links or mentions."""
+    return re.sub(r"[<>*_`~|\[\]@]", "", str(text or "")).strip()
+
+
+def _flag(code: str) -> str:
+    if not re.fullmatch(r"[A-Z]{2}", code or ""):
+        return ""
+    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in code) + " "
+
+
+def _breach_rows(rows: list[dict], platform: Platform, tz) -> list[str]:
+    lines = []
+    for row in rows:
+        countries = [c for c in (row.get("countries") or "").split(",") if c]
+        where = " ".join(f"{_flag(c)}{c}" for c in countries)
+        when = datetime.fromtimestamp(row["first"], tz) if row.get("first") else None
+        name = _plain(row.get("victim") or "?")
+        name = f"*{name}*" if platform == Platform.SLACK else f"**{name}**"
+        link = row.get("link") or ""
+        details = (
+            (f"<{link}|details>" if platform == Platform.SLACK else f"[details]({link})")
+            if link
+            else ""
+        )
+        parts = [
+            f"• {name} — {_plain(row.get('groups') or '?')}",
+            where,
+            f"{when.day} {when:%b %Y}" if when else "",
+            (row.get("trackers") or "").replace(",", ", "),
+            details,
+        ]
+        lines.append(" · ".join(p for p in parts if p))
+    return lines
+
+
+def _hibp_line(breach: dict, platform: Platform) -> str:
+    title = str(breach.get("name") or "?")
+    count = breach.get("accounts")
+    classes = ", ".join(str(c) for c in (breach.get("data_classes") or [])[:4])
+    parts = [f"breached {breach.get('date') or '?'}"]
+    if isinstance(count, int):
+        parts.append(f"{count:,} accounts")
+    if classes:
+        parts.append(classes)
+    name = f"*{title}*" if platform == Platform.SLACK else f"**{title}**"
+    return f"• {name} — " + " · ".join(parts)
+
+
+async def _hibp_domain(scheduler, domain: str) -> list[dict] | None:
+    """HIBP's breaches for *domain* via the HIBP provider; None if unavailable."""
+    processor = getattr(getattr(scheduler, "pipeline", None), "processor", None)
+    providers = getattr(processor, "providers", None) or []
+    hibp = next((p for p in providers if p.name == "HIBP" and p.enabled), None)
+    if hibp is None:
+        return None
+    result = await hibp.lookup(IOC(value=domain, type=IOCType.DOMAIN, raw=domain))
+    if result is None:
+        return []
+    if result.error:
+        raise RuntimeError(result.error)
+    return list((result.details or {}).get("breaches") or [])
+
+
+async def handle_breach_command(
+    args: list[str],
+    scheduler,
+    reply: Callable[[str], Awaitable[object]],
+    platform: Platform = Platform.SLACK,
+) -> None:
+    """Search collected ransomware leak-site listings (and HIBP for domains)."""
+    if scheduler is None:
+        await reply("⏳ The digest pipeline isn't running yet.")
+        return
+    if not args or args[0].lower() in ("help", "?"):
+        await reply(_BREACH_USAGE)
+        return
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(getattr(scheduler, "timezone", "UTC") or "UTC")
+    store = scheduler.store
+    status = await asyncio.to_thread(store.leak_status)
+    since = (
+        f"{status['listings']} listings collected since "
+        f"{datetime.fromtimestamp(status['oldest'], tz):%d %b %Y}"
+        if status["oldest"]
+        else "no leak-site listings collected yet"
+    )
+    sub = args[0].lower()
+    if sub == "status":
+        lines = [f"🏴‍☠️ Leak sites: {since}."]
+        for tracker, last in status["trackers"]:
+            lines.append(
+                f"• {tracker}: last new listing {datetime.fromtimestamp(last, tz):%d %b %H:%M}"
+            )
+        await reply("\n".join(lines))
+        return
+    if sub == "recent":
+        rows = await asyncio.to_thread(store.leak_listings, None, True, 10)
+        if not rows:
+            await reply(f"No leak-site listings posted yet ({since}).")
+            return
+        await reply(
+            "\n".join(["🏴‍☠️ Latest leak-site listings posted:", *_breach_rows(rows, platform, tz)])
+        )
+        return
+
+    query = _normalize_value("domain", " ".join(args).strip())
+    if len(query) < 3:
+        await reply("Search for at least 3 characters.")
+        return
+    rows = await asyncio.to_thread(store.leak_listings, query, False, 10)
+    lines = [f"🔍 Leak-site listings matching `{_plain(query)}` ({since}):"]
+    lines.extend(_breach_rows(rows, platform, tz) or ["• none found"])
+    if _DOMAIN_RE.match(query):
+        domain = query.lower()
+        try:
+            breaches = await _hibp_domain(scheduler, domain)
+        except Exception as exc:
+            logger.warning("HIBP domain lookup failed for %s: %s", domain, exc)
+            lines.append("⚠️ Have I Been Pwned lookup failed.")
+        else:
+            if breaches is not None:
+                lines.append(f"🔓 Have I Been Pwned breaches for `{domain}`:")
+                lines.extend(
+                    [_hibp_line(b, platform) for b in breaches[:10]] or ["• none on record"]
+                )
     await reply("\n".join(lines))

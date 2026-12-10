@@ -9,6 +9,7 @@ import feedparser
 import httpx
 
 from . import reddit
+from .adapters import ADAPTERS
 from .fetcher import (
     _extract_feed_items,
     _extract_json_feed_items,
@@ -115,6 +116,13 @@ async def _collect_source(source: dict) -> tuple[list[dict], str | None]:
         return [], "Source download failed"
     raw, content_type, final_url = response
     try:
+        kind = source.get("kind")
+        if kind:
+            parser = ADAPTERS.get(str(kind))
+            if parser is None:
+                return [], f"Unknown source kind: {kind}"
+            # Adapters parse whole feeds (RansomFeed is ~500 KB): off the loop.
+            return await asyncio.to_thread(parser, raw, source), None
         if "json" in content_type or url.split("?")[0].endswith(".json"):
             data = json.loads(raw)
             if not isinstance(data, (dict, list)):

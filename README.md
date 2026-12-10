@@ -120,6 +120,42 @@ Watch those for a few days (`docker compose logs | grep Routing`), adjust the ma
 
 For a separate alert topic with its own feeds and poll interval, set `watch_mode: true` and `alert_keywords`; quiet hours apply unless `ignore_active_hours: true` (SEQ Weather Alerts posts around the clock). See [the topic template](config/digests/template.yaml.example).
 
+## Breaches and ransomware leak sites
+
+Two topics share one channel (`BREACHES_CHANNEL`):
+
+- **Breaches & Leaks** ([topic](config/digests/breaches.yaml)) is a normal digest. Its sources are Have I Been Pwned's latest verified breaches, DataBreaches.net, DataBreachToday, iTnews Security, Troy Hunt, and Google News searches for Australian breaches and the OAIC (whose own feed blocks cloud IPs). It has a `description`, so routing can also offer it breach stories from every other source. Scale phrases such as "million customers" or "patient data" are topic `alert_keywords`, so big breaches also go to the urgent channel at once.
+- **Ransomware Leak Sites** ([topic](config/digests/leak-sites.yaml)) is a watch topic. It covers victim listings from [ransomware.live](https://www.ransomware.live), [RansomFeed](https://ransomfeed.it) and [RansomLook](https://www.ransomlook.io), which republish what extortion groups post on their leak sites. It polls every 10 minutes and posts each Australian victim once, as a card built from the listing's facts with no model call. The card shows the group, the country, the domain, and any breaches Have I Been Pwned holds for that domain. A tracker's stated country is trusted. RansomLook states none, so its listings match on the victim's name and domain (`Australia`, `Pty Ltd`, `.au`). Quiet hours hold alerts until morning; set `ignore_active_hours: true` to post overnight. Victims naming an `urgent_keywords` word (for example `Hospital`) also go to the urgent channel. Australian listings are offered to routing (`share_when`), so another topic can pick one up; the rest stay out of routing. Leak-site descriptions can quote stolen data, so they are never stored, fetched or sent to the model.
+
+Domains posted in chat (and `!osint domain`) also show any breaches Have I Been Pwned holds for them. This needs no key; `HIBP_API_KEY` is only needed for email lookups.
+
+```
+!breach recent              # latest leak-site listings posted
+!breach repco               # search every collected listing by victim name
+!breach repco.com.au        # the same, plus breaches Have I Been Pwned holds for the domain
+!breach status              # listings collected, latest from each tracker
+```
+
+Search covers listings collected within `retention_days` (90). Leak-site claims are unverified, and groups sometimes list victims falsely or repeat old data.
+
+## How a digest is built
+
+Collection and publishing are separate. Sources are collected into the store every `collection_minutes`; a source's `kind` picks a parser from `signalsage/digest/adapters.py` (the leak trackers are adapters). Without a `kind`, the source is handled as RSS/Atom, JSON or a web page. An adapter can attach structured `facts` to each story (country, group, domain, ...).
+
+Each publish runs the topic through named stages ([stages.py](signalsage/digest/stages.py)):
+
+`dedupe → filter → score → alert → cluster → select → summarize → headlines → enqueue`
+
+A topic configures them with:
+
+- `filter:` criteria on facts, e.g. `{country: [AU], hints: [regex, ...]}`. A stated fact is trusted; when it's missing, a hint must match the headline or domain.
+- `enrich:` enrichers for selected stories: `cves` (the default) and `hibp_domain`.
+- `summarize:` `auto` (the default: facts when a story has them, otherwise the model), `llm`, or `facts`.
+- `repost_window_hours:` this topic's same-URL/same-story repost window.
+- `stages:` an explicit stage list. New stages, enrichers, adapters and facts summaries register with a decorator.
+
+A source can set `share_when:` (same criteria as `filter`) to offer only matching stories to routing.
+
 ## Podcasts
 
 When a podcast episode is shortlisted, the bot downloads its audio and Gemini transcribes it (Files API upload, deleted straight after); a 30-minute episode takes about 15 seconds and no local RAM. Only shortlisted episodes are transcribed, and transcripts are cached. Episodes over 64 MB (about an hour, the free tier's per-minute token limit) use their feed description. Transcripts are condensed to `article_chars` (opening plus the passages that best match the title and topic keywords) before summarizing. Set `digest.transcribe_podcasts: false` to turn it off.

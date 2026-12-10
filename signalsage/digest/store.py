@@ -715,6 +715,59 @@ class ArticleStore:
                 (time.time() - 14 * 86400,),
             )
 
+    def leak_listings(
+        self, query: str | None = None, delivered_only: bool = False, limit: int = 10
+    ) -> list[dict]:
+        """Leak-site listings (stories with ``facts.kind == leak_listing``), one row per victim.
+
+        *query* matches the victim name or its loose key; *delivered_only* keeps
+        victims that were posted somewhere (the watched-country alerts).
+        """
+        where = ["json_extract(a.data, '$.facts.kind')='leak_listing'"]
+        params: list = []
+        if query:
+            from .adapters import victim_key
+
+            where.append(
+                "(lower(json_extract(a.data, '$.facts.victim')) LIKE ? "
+                "OR json_extract(a.data, '$.identity_key') LIKE ?)"
+            )
+            params += [f"%{query.lower()}%", f"leak:%{victim_key(query)}%"]
+        if delivered_only:
+            where.append(
+                "EXISTS (SELECT 1 FROM deliveries d JOIN articles b ON b.id=d.article "
+                "WHERE b.identity=a.identity)"
+            )
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT a.identity,
+                    MIN(COALESCE(json_extract(a.data, '$.published_ts'), a.collected)) AS first,
+                    MAX(a.collected) AS last,
+                    MAX(json_extract(a.data, '$.facts.victim')) AS victim,
+                    group_concat(DISTINCT json_extract(a.data, '$.facts.group')) AS groups,
+                    group_concat(DISTINCT json_extract(a.data, '$.facts.country')) AS countries,
+                    group_concat(DISTINCT json_extract(a.data, '$.facts.tracker')) AS trackers,
+                    MAX(json_extract(a.data, '$.facts.domain')) AS domain,
+                    MIN(json_extract(a.data, '$.link')) AS link
+                FROM articles a WHERE {" AND ".join(where)}
+                GROUP BY a.identity ORDER BY last DESC LIMIT ?""",
+                (*params, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def leak_status(self) -> dict:
+        """Listings stored, the oldest one, and each tracker's latest collection."""
+        with self.connect() as db:
+            total, oldest = db.execute(
+                """SELECT COUNT(*), MIN(collected) FROM articles
+                WHERE json_extract(data, '$.facts.kind')='leak_listing'"""
+            ).fetchone()
+            trackers = db.execute(
+                """SELECT json_extract(data, '$.facts.tracker'), MAX(collected) FROM articles
+                WHERE json_extract(data, '$.facts.kind')='leak_listing' GROUP BY 1 ORDER BY 1"""
+            ).fetchall()
+        return {"listings": int(total), "oldest": oldest, "trackers": [tuple(t) for t in trackers]}
+
     def source_health(self, stale_days: int = 14, retired_days: int = 2) -> dict:
         """Return failing and stale sources across topics.
 

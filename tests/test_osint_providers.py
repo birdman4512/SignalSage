@@ -319,11 +319,44 @@ async def test_hibp_sensitive_breach_flagged(hibp):
     assert "sensitive" in result.summary.lower()
 
 
-async def test_hibp_disabled_without_key():
+async def test_hibp_without_key_does_domains_only():
     provider = HIBPProvider(api_key=None)
-    assert provider.enabled is False
+    assert provider.enabled is True
+    assert provider.supports(IOCType.DOMAIN) and not provider.supports(IOCType.EMAIL)
 
 
 def test_circl_pdns_disabled_without_key():
     provider = CIRCLPDNSProvider(api_key=None)
     assert provider.enabled is False
+
+
+async def test_hibp_domain_breaches_need_no_key():
+    keyless = HIBPProvider()
+    assert keyless.enabled
+    assert keyless.supports(IOCType.DOMAIN)
+    assert not keyless.supports(IOCType.EMAIL)  # email lookups still need the key
+    breaches = [
+        {"Name": "Adobe", "Title": "Adobe", "BreachDate": "2013-10-04", "PwnCount": 152445165},
+        {"Name": "Adobe2019", "Title": "Adobe (2019)", "BreachDate": "2019-10-26"},
+    ]
+    ioc = IOC(value="Adobe.com", type=IOCType.DOMAIN)
+    with patch("httpx.AsyncClient") as mock_cls:
+        get = AsyncMock(return_value=_mock_response(200, breaches))
+        mock_cls.return_value.__aenter__.return_value.get = get
+        result = await keyless.lookup(ioc)
+    assert get.await_args.kwargs["params"] == {"domain": "adobe.com"}
+    assert "hibp-api-key" not in get.await_args.kwargs["headers"]
+    assert result is not None
+    assert result.malicious is None  # a breached organisation isn't a threat
+    assert result.summary.startswith("Domain breached 2 times: Adobe (2019) (2019-10-26)")
+    assert "152,445,165 accounts" in result.summary
+    assert result.report_url == "https://haveibeenpwned.com/Breach/Adobe2019"
+
+
+async def test_hibp_domain_without_breaches_adds_nothing():
+    ioc = IOC(value="example.com", type=IOCType.DOMAIN)
+    with patch("httpx.AsyncClient") as mock_cls:
+        mock_cls.return_value.__aenter__.return_value.get = AsyncMock(
+            return_value=_mock_response(200, [])
+        )
+        assert await HIBPProvider().lookup(ioc) is None

@@ -1,0 +1,25 @@
+# One digest topic per file. See template.yaml.example for the full field reference.
+# Ransomware leak-site listings for Australian victims, posted as they appear.
+# Sources are the three public trackers in config/sources.yaml (kind:
+# ransomware_live / ransomfeed / ransomlook). Each listing is a story with facts
+# (victim, group, country, domain); leak-site descriptions are never kept,
+# fetched or sent to the model.
+name: "Ransomware Leak Sites"
+tags: [leaksites, ransomware]     # !digest leaksites
+watch_mode: true
+poll_interval_minutes: 10
+# ignore_active_hours: true       # post overnight too; by default quiet hours hold alerts until morning
+lookback: "2d"                    # first start imports two days, not a week of victims
+top_stories_count: 10
+post_mode: individual
+icon: "🏴‍☠️"
+# Stages (signalsage/digest/stages.py):
+filter:                           # a tracker's stated country is trusted; else the hints decide
+  country: [AU]
+  hints: ['\bAustralian?\b', '\bPty\.? Ltd\b', '\.au\b']
+summarize: facts                  # card from the listing's facts; no model call
+enrich: [hibp_domain]             # breaches HIBP holds for the victim's domain, when known
+repost_window_hours: 336          # one post per victim per 14 days, whichever trackers list it
+# Victims naming one of these also go to digest.urgent.channel (quiet hours apply):
+urgent_keywords: []               # e.g. ["Hospital", "Health", "Council", "Government", "Bank"]
+digest_channel: "${BREACHES_CHANNEL:-#breaches}"

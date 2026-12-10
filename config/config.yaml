@@ -72,7 +72,7 @@ intel:
       api_key: ${CIRCL_PDNS_KEY}      # "user:password" — free account at circl.lu/services/passive-dns/
     hibp:
       enabled: true
-      api_key: ${HIBP_API_KEY}        # required — https://haveibeenpwned.com/API/Key
+      api_key: ${HIBP_API_KEY}        # email lookups only — https://haveibeenpwned.com/API/Key; domain breaches need no key
     bgpview:
       enabled: true                   # free, no key required — https://bgpview.io/
 

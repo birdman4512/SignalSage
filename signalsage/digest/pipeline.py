@@ -3,21 +3,14 @@
 import asyncio
 import json
 import logging
-import re
 import time
-
-from signalsage.ioc.models import IOC, IOCType
-from signalsage.llm.base import LLMRateLimitError
 
 from . import reddit
 from .collection import collect_source, fetch_article_text
+from .enrichers import ENRICHERS
 from .fetcher import _transcribe_audio, clean_title, parse_lookback
 from .ranking import (
-    contains,
     fingerprint,
-    score_article,
-    semantic_feedback_bonus,
-    similar_story,
 )
 from .routing import (
     CallBudget,
@@ -29,18 +22,18 @@ from .routing import (
     routing_settings,
     vetoed,
 )
+from .stages import (
+    STAGES,
+    URGENT_MAX_AGE_SECONDS,  # noqa: F401  (re-exported)
+    Run,
+    TranscriptPending,
+    facts_match,
+    topic_stages,
+)
 from .store import ArticleStore
-from .summarizer import SummaryValidationError, excerpt_summary
 from .transcripts import fetch_transcript, select_passages, transcript_url
 
 logger = logging.getLogger(__name__)
-
-# The global urgent route only posts stories published (or first seen) this recently.
-URGENT_MAX_AGE_SECONDS = 86400
-
-
-class TranscriptPending(ValueError):
-    """The show's published transcript isn't out yet; retry on a later run."""
 
 
 class DigestPipeline:
@@ -186,8 +179,18 @@ class DigestPipeline:
         return destinations
 
     async def prepare(
-        self, article: dict, source: dict | None = None, focus_terms: list[str] | None = None
+        self,
+        article: dict,
+        source: dict | None = None,
+        focus_terms: list[str] | None = None,
+        enrichers: list[str] | None = None,
     ) -> dict:
+        """Fetch a selected story's text and run its enrichers; cached with the story.
+
+        *enrichers* names entries of ``ENRICHERS`` (default ``["cves"]`` while
+        ``enrich_cves`` is on). A story with source ``facts`` is never fetched:
+        its stored summary is all of its text.
+        """
         if article.get("body"):
             return article
         budget = int(self.settings.get("article_chars", 6000))
@@ -202,7 +205,9 @@ class DigestPipeline:
             if age < float(self.settings.get("transcript_wait_days", 4)) * 86400:
                 raise TranscriptPending(f"Transcript not yet published: {published_url}")
             logger.info("No transcript at %s; using the feed description", published_url)
-        if published:
+        if article.get("facts"):
+            kind = "source facts"
+        elif published:
             body, kind = published, "show transcript"
         elif article.get("whole_page"):
             kind = "source page"
@@ -223,31 +228,14 @@ class DigestPipeline:
             # A transcript runs to ~40-130k chars but the model reads `budget`;
             # send its most on-topic passages instead of the opening chatter.
             body = select_passages(body, article.get("title", ""), focus_terms or [], budget)
-        enrichment = []
-        if self.processor and self.settings.get("enrich_cves", True):
-            cves = list(
-                dict.fromkeys(
-                    re.findall(r"\bCVE-\d{4}-\d{4,}\b", article["title"] + " " + body, re.I)
-                )
-            )[:3]
-            for cve in cves:
-                try:
-                    results = await self.processor.lookup_ioc(
-                        IOC(value=cve.upper(), type=IOCType.CVE, raw=cve)
-                    )
-                    for result in results:
-                        if not result.error:
-                            enrichment.append(
-                                {
-                                    "indicator": cve.upper(),
-                                    "provider": result.provider,
-                                    "summary": result.summary,
-                                    "details": result.details,
-                                    "report_url": result.report_url,
-                                }
-                            )
-                except Exception:
-                    logger.exception("Article CVE enrichment failed for %s", cve)
+        if enrichers is None:
+            enrichers = ["cves"] if self.settings.get("enrich_cves", True) else []
+        enrichment: list[dict] = []
+        for name in enrichers:
+            try:
+                enrichment.extend(await ENRICHERS[name](self, article, body))
+            except Exception:
+                logger.exception("Enricher %s failed for %s", name, article["id"][:12])
         body = body[: int(self.settings.get("article_chars", 6000))]
         await self.store.acall("cache_content", article["id"], body, kind, enrichment)
         article.update(body=body, body_kind=kind, enrichment=enrichment)
@@ -357,372 +345,131 @@ class DigestPipeline:
         alert_terms=None,
         channel=None,
     ):
-        """Select, summarize and queue *topic*'s best stories.
+        """Select, summarize and queue *topic*'s best stories, through its stages.
 
         ``urgent`` keeps only stories matching an alert term (``alert_terms``,
         else the topic's ``alert_keywords``). ``channel`` forces the destination,
         which the global urgent route uses to post any topic's alerts to one
         channel; those runs are marked so they can be counted and deduplicated.
+        See :mod:`signalsage.digest.stages` for the stages and topic options.
         """
-        urgent_route = channel is not None
         async with self._publish_lock:
-            started = time.time()
-            metrics: dict = {
-                "candidates": 0,
+            run = await self._start_run(
+                topic, top_n, override_channel, progress, urgent, alert_terms, channel
+            )
+            if run is None:
+                return
+            for name in topic_stages(topic):
+                await STAGES[name](run)
+            metrics = run.metrics
+            metrics["seconds"] = round(time.time() - run.started, 3)
+            if run.urgent_route and not metrics["queued"]:
+                # Runs every collection for every topic: only alerts are news.
+                logger.debug("Urgent check %s: %s", topic["name"], metrics)
+            else:
+                await self.store.acall("record_run", topic["name"], run.started, metrics)
+                logger.info("Digest run %s: %s", topic["name"], metrics)
+        await self.flush(allowed=delivery_allowed)
+
+    async def _start_run(
+        self, topic, top_n, override_channel, progress, urgent, alert_terms, channel
+    ) -> Run | None:
+        """Everything a run's stages share: destinations, reservations, profile, candidates."""
+        urgent_route = channel is not None
+        started = time.time()
+        if urgent_route:
+            destinations = self.destinations({**topic, "digest_channel": channel})
+        else:
+            destinations = self.destinations(topic, override_channel)
+        if not destinations:
+            return None
+        # A revised version of a page posted within this window isn't re-posted.
+        repost_hours = float(
+            topic.get("repost_window_hours", self.settings.get("repost_window_hours", 24))
+        )
+        # A story already sent to the urgent channel isn't repeated by digests.
+        urgent_seen = []
+        if not urgent:
+            route_channel = (self.settings.get("urgent") or {}).get("channel")
+            if route_channel:
+                for dest, _, _ in self.destinations({"digest_channel": route_channel}):
+                    if dest not in {d for d, _, _ in destinations}:
+                        urgent_seen.append(
+                            await self.store.acall("reservations", dest, repost_hours)
+                        )
+        include, exclude = self.keywords.get(topic["name"])
+        sources_by_url = {
+            **self.source_config,
+            **{s["url"]: s for s in topic.get("sources", []) if s.get("url")},
+        }
+        profile = {**self.profile, **topic.get("profile", {})}
+        key_parts: list = [profile, include, exclude]
+        if topic.get("filter"):
+            key_parts.append(topic["filter"])  # a new filter reconsiders rejections
+        profile_key = fingerprint(key_parts)
+        candidates = await self.store.acall(
+            "candidates",
+            topic["name"],
+            profile_key,
+            max_age_days=float(self.settings.get("max_article_age_days", 8)),
+        )
+        # Safe to snapshot: _publish_lock serialises every enqueue.
+        reservations = {
+            dest: await self.store.acall("reservations", dest, repost_hours)
+            for dest, _, _ in destinations
+        }
+        run = Run(
+            pipeline=self,
+            topic=topic,
+            top_n=top_n,
+            progress=progress,
+            urgent=urgent,
+            urgent_route=urgent_route,
+            alert_terms=alert_terms,
+            started=started,
+            metrics={
+                "candidates": len(candidates),
                 "rejected": 0,
                 "deduplicated": 0,
                 "summaries": 0,
                 "cached": 0,
                 "failed": 0,
                 "queued": 0,
-            }
-            if urgent_route:
-                destinations = self.destinations({**topic, "digest_channel": channel})
-            else:
-                destinations = self.destinations(topic, override_channel)
-            if not destinations:
-                return
-            # A revised version of a page posted within this window isn't re-posted.
-            repost_hours = float(self.settings.get("repost_window_hours", 24))
-            # A story already sent to the urgent channel isn't repeated by digests.
-            urgent_seen = []
-            if not urgent:
-                route_channel = (self.settings.get("urgent") or {}).get("channel")
-                if route_channel:
-                    for dest, _, _ in self.destinations({"digest_channel": route_channel}):
-                        if dest not in {d for d, _, _ in destinations}:
-                            urgent_seen.append(
-                                await self.store.acall("reservations", dest, repost_hours)
-                            )
-            include, exclude = self.keywords.get(topic["name"])
-            sources_by_url = {
-                **self.source_config,
-                **{s["url"]: s for s in topic.get("sources", []) if s.get("url")},
-            }
-            profile = {**self.profile, **topic.get("profile", {})}
-            threshold = float(profile.get("minimum_score", 2.5))
-            feedback = await self.store.acall("feedback_weights")
-            profile_key = fingerprint([profile, include, exclude])
-            candidates = await self.store.acall(
-                "candidates",
-                topic["name"],
-                profile_key,
-                max_age_days=float(self.settings.get("max_article_age_days", 8)),
+            },
+            destinations=destinations,
+            reservations=reservations,
+            urgent_seen=urgent_seen,
+            include=include,
+            exclude=exclude,
+            profile=profile,
+            threshold=float(profile.get("minimum_score", 2.5)),
+            profile_key=profile_key,
+            feedback=await self.store.acall("feedback_weights"),
+            sources_by_url=sources_by_url,
+            candidates=candidates,
+        )
+        embed_key = getattr(self.summarizer, "embedding_key", None)
+        if embed_key and hasattr(self.store, "embeddings"):
+            recent_ids = list(
+                {
+                    other["id"]
+                    for _, recent in [*reservations.values(), *urgent_seen]
+                    for other in recent
+                    if other.get("id")
+                }
             )
-            metrics["candidates"] = len(candidates)
-            # Safe to snapshot: _publish_lock serialises every enqueue.
-            reservations = {
-                dest: await self.store.acall("reservations", dest, repost_hours)
-                for dest, _, _ in destinations
-            }
-            embed_key = getattr(self.summarizer, "embedding_key", None)
-            cand_vecs: dict[str, list[float]] = {}
-            recent_vecs: dict[str, list[float]] = {}
-            liked_vecs: list[list[float]] = []
-            disliked_vecs: list[list[float]] = []
-            if embed_key and hasattr(self.store, "embeddings"):
-                recent_ids = list(
-                    {
-                        other["id"]
-                        for _, recent in [*reservations.values(), *urgent_seen]
-                        for other in recent
-                        if other.get("id")
-                    }
+            all_ids = [c["id"] for c in candidates] + recent_ids
+            if all_ids:
+                all_vecs = await self.store.acall("embeddings", all_ids, embed_key)
+                run.cand_vecs = {
+                    c["id"]: all_vecs[c["id"]] for c in candidates if c["id"] in all_vecs
+                }
+                run.recent_vecs = {rid: all_vecs[rid] for rid in recent_ids if rid in all_vecs}
+            if hasattr(self.store, "feedback_embeddings"):
+                run.liked_vecs, run.disliked_vecs = await self.store.acall(
+                    "feedback_embeddings", embed_key
                 )
-                all_ids = [c["id"] for c in candidates] + recent_ids
-                if all_ids:
-                    all_vecs = await self.store.acall("embeddings", all_ids, embed_key)
-                    cand_vecs = {
-                        c["id"]: all_vecs[c["id"]] for c in candidates if c["id"] in all_vecs
-                    }
-                    recent_vecs = {rid: all_vecs[rid] for rid in recent_ids if rid in all_vecs}
-                if hasattr(self.store, "feedback_embeddings"):
-                    liked_vecs, disliked_vecs = await self.store.acall(
-                        "feedback_embeddings", embed_key
-                    )
-            ranked = []
-            for article in candidates:
-                art_vec = cand_vecs.get(article["id"])
-                if all(
-                    self.store.reserved(reservations[dest], article, art_vec, recent_vecs)
-                    for dest in reservations
-                ) or any(
-                    self.store.reserved(seen, article, art_vec, recent_vecs) for seen in urgent_seen
-                ):
-                    metrics["deduplicated"] += 1
-                    continue
-                sem_bonus, sem_reason = semantic_feedback_bonus(art_vec, liked_vecs, disliked_vecs)
-                score, reasons, veto = score_article(
-                    article,
-                    profile,
-                    include,
-                    exclude,
-                    feedback,
-                    open_topic=not include,
-                    semantic_bonus=sem_bonus,
-                    semantic_reason=sem_reason,
-                )
-                if article.get("routed") and not veto and score < threshold:
-                    # Routing already judged it relevant here; don't ask again.
-                    score = threshold
-                    reasons.append(f"Routed: {article['routed']}")
-                if veto or score <= 0:
-                    await self.store.acall(
-                        "decision",
-                        topic["name"],
-                        article["id"],
-                        profile_key,
-                        "rejected",
-                        score,
-                        reasons,
-                    )
-                    metrics["rejected"] += 1
-                    continue
-                if urgent:
-                    terms = alert_terms if alert_terms is not None else topic.get("alert_keywords")
-                    text = article["title"] + " " + article.get("summary", "")
-                    if not terms or not any(contains(text, term) for term in terms):
-                        continue
-                    # Urgent means new: older matches wait for the normal digest.
-                    when = article.get("published_ts") or article.get("collected") or started
-                    if urgent_route and when < started - URGENT_MAX_AGE_SECONDS:
-                        continue
-                article.update(relevance_score=score, reasons=reasons)
-                ranked.append(article)
-            ranked.sort(
-                key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True
-            )
-            clustered: list[dict] = []
-            for article in ranked:
-                vec_a = cand_vecs.get(article["id"])
-                rep = next(
-                    (
-                        existing
-                        for existing in clustered
-                        if similar_story(article, existing, vec_a, cand_vecs.get(existing["id"]))
-                    ),
-                    None,
-                )
-                if rep is not None:
-                    metrics["deduplicated"] += 1
-                    src = str(article.get("source_name") or "").strip()
-                    others = rep.setdefault("other_sources", [])
-                    if src and src != rep.get("source_name") and src not in others:
-                        others.append(src)
-                        base = rep.setdefault("_base_score", rep["relevance_score"])
-                        rep["relevance_score"] = base + min(1.5, 0.5 * len(others))
-                        rep["reasons"] = [
-                            r for r in rep["reasons"] if not r.startswith("Covered by ")
-                        ]
-                        rep["reasons"].append(f"Covered by {len(others) + 1} sources")
-                else:
-                    clustered.append(article)
-            clustered.sort(
-                key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True
-            )
-            selected: list[dict] = []
-            tried: set[str] = set()
-            # Bound model work even when a feed or first-install backlog is large:
-            # at most top_n * 2 distinct stories are considered per run, with a
-            # soft per-source diversity cap that backfills if needed.
-            max_per_source = max(
-                0, int(topic.get("max_per_source", self.settings.get("max_per_source", 2)))
-            )
-            window: list[dict] = []
-            deferred_source: list[dict] = []
-            source_counts: dict[str, int] = {}
-            for article in clustered:
-                if len(window) >= top_n * 2:
-                    break
-                if time.monotonic() < self._generation_retry.get(article["id"], 0):
-                    continue
-                src_key = str(article.get("source_url") or article.get("source_name") or "").strip()
-                if (
-                    max_per_source > 0
-                    and src_key
-                    and source_counts.get(src_key, 0) >= max_per_source
-                ):
-                    deferred_source.append(article)
-                    continue
-                window.append(article)
-                if src_key:
-                    source_counts[src_key] = source_counts.get(src_key, 0) + 1
-            for article in deferred_source:
-                if len(window) >= top_n * 2:
-                    break
-                window.append(article)
-            borderline = [a for a in window if a["relevance_score"] < threshold]
-            verdicts: dict = {}
-            if borderline:
-                judge_profile = {**profile, "keywords": include, "topic_name": topic["name"]}
-                if topic.get("description"):
-                    judge_profile["topic_description"] = str(topic["description"]).strip()
-                if hasattr(self.store, "recent_feedback_headlines"):
-                    liked_ex, disliked_ex = await self.store.acall("recent_feedback_headlines", 8)
-                    if liked_ex:
-                        judge_profile["liked_examples"] = liked_ex
-                    if disliked_ex:
-                        judge_profile["disliked_examples"] = disliked_ex
-                verdicts = await self._judge_all(borderline, judge_profile)
-            awaiting: list[dict] = []  # selected, still needing a model summary
-            cache_key = self.summarizer.cache_key
-            for article in window:
-                if len(selected) >= top_n:
-                    break
-                tried.add(article["id"])
-                try:
-                    if article["relevance_score"] < threshold:
-                        verdict = verdicts.get(article["id"]) or ValueError("No relevance verdict")
-                        if isinstance(verdict, Exception):
-                            raise verdict
-                        relevant, reason = verdict
-                        if not relevant:
-                            await self.store.acall(
-                                "decision",
-                                topic["name"],
-                                article["id"],
-                                profile_key,
-                                "rejected",
-                                article["relevance_score"],
-                                [reason],
-                            )
-                            metrics["rejected"] += 1
-                            continue
-                        article["reasons"].append(reason)
-                    await self.store.acall(
-                        "decision",
-                        topic["name"],
-                        article["id"],
-                        profile_key,
-                        "selected",
-                        article["relevance_score"],
-                        article["reasons"],
-                    )
-                    article = await self.prepare(
-                        article, sources_by_url.get(article.get("source_url", "")), include
-                    )
-                    if article.get("cached_summary") and article.get("summary_key") == cache_key:
-                        article["card"] = self._card(article, json.loads(article["cached_summary"]))
-                        metrics["cached"] += 1
-                    else:
-                        awaiting.append(article)
-                    selected.append(article)
-                except TranscriptPending as exc:
-                    metrics["deferred"] = metrics.get("deferred", 0) + 1
-                    logger.info("Article %s deferred: %s", article["id"][:12], exc)
-                except Exception as exc:
-                    metrics["failed"] += 1
-                    self._generation_retry[article["id"]] = time.monotonic() + 300
-                    logger.warning("Article %s remains pending: %s", article["id"][:12], exc)
-            if awaiting:
-                if progress:
-                    titles = "; ".join(a["title"][:60] for a in awaiting[:3])
-                    await progress(f"Summarizing {len(awaiting)}: {titles}")
-                results = await self._summarize_all(awaiting, profile, include)
-                for article in awaiting:
-                    result = results.get(article["id"]) or RuntimeError("No summary produced")
-                    try:
-                        if isinstance(result, SummaryValidationError):
-                            # At temperature 0 a retry fails identically, so post a
-                            # verbatim excerpt instead. It's cached under this
-                            # model/prompt key; a model change gets a fresh attempt.
-                            logger.info("Article %s: %s; quoting it", article["id"][:12], result)
-                            summary = excerpt_summary(article)
-                            metrics["quoted"] = metrics.get("quoted", 0) + 1
-                        elif isinstance(result, LLMRateLimitError):
-                            # Out of model quota: post the story as a quoted excerpt
-                            # now rather than holding it. Not cached, so a later
-                            # selection under a fresh quota can still summarise it.
-                            logger.warning("Article %s: %s; quoting it", article["id"][:12], result)
-                            article["card"] = self._card(article, excerpt_summary(article))
-                            metrics["quoted"] = metrics.get("quoted", 0) + 1
-                            continue
-                        elif isinstance(result, Exception):
-                            raise result
-                        else:
-                            summary = result
-                            metrics["summaries"] += 1
-                        await self.store.acall(
-                            "cache_summary", article["id"], cache_key, json.dumps(summary)
-                        )
-                        article["card"] = self._card(article, summary)
-                    except Exception as exc:
-                        metrics["failed"] += 1
-                        self._generation_retry[article["id"]] = time.monotonic() + 300
-                        selected.remove(article)
-                        logger.warning("Article %s remains pending: %s", article["id"][:12], exc)
-            # The next-best confident matches ride along as headline-only links:
-            # no model work, and once shown they count as delivered.
-            headline_count = (
-                0
-                if urgent
-                else int(topic.get("headline_count", self.settings.get("headline_count", 5)))
-            )
-            headlines: list[dict] = []
-            for article in clustered:
-                if len(headlines) >= headline_count:
-                    break
-                vec_a = cand_vecs.get(article["id"])
-                if (
-                    article["id"] in tried
-                    or article["relevance_score"] < threshold
-                    or any(
-                        similar_story(article, other, vec_a, cand_vecs.get(other["id"]))
-                        for other in selected + headlines
-                    )
-                ):
-                    continue
-                headlines.append(article)
-            individual = self.post_mode(topic) == "individual"
-            for destination, notify, channel in destinations:
-                articles = [
-                    a
-                    for a in selected
-                    if not self.store.reserved(
-                        reservations[destination], a, cand_vecs.get(a["id"]), recent_vecs
-                    )
-                ]
-                if not articles:
-                    continue
-                extras = [
-                    a
-                    for a in headlines
-                    if not self.store.reserved(
-                        reservations[destination], a, cand_vecs.get(a["id"]), recent_vecs
-                    )
-                ]
-                # "combined": every story in one message. "individual": one message
-                # per story, with the headline-only extras on the last one.
-                groups = [[a] for a in articles] if individual else [articles]
-                for number, group in enumerate(groups, 1):
-                    group_extras = extras if number == len(groups) else []
-                    body = self._digest_body(
-                        channel,
-                        group,
-                        group_extras,
-                        urgent,
-                        urgent_route,
-                        single=individual,
-                        icon=str(topic.get("icon") or ""),
-                    )
-                    owner = getattr(notify, "__self__", None)
-                    if owner is not None and hasattr(owner, "digest_payloads"):
-                        body["payloads"] = owner.digest_payloads(
-                            topic["name"], body["summary"], body["meta"]
-                        )
-                    await self.store.acall(
-                        "enqueue", destination, topic["name"], body, group + group_extras
-                    )
-                metrics["queued"] += len(articles)
-                metrics["headlines"] = len(extras)
-            metrics["seconds"] = round(time.time() - started, 3)
-            if urgent_route and not metrics["queued"]:
-                # Runs every collection for every topic: only alerts are news.
-                logger.debug("Urgent check %s: %s", topic["name"], metrics)
-            else:
-                await self.store.acall("record_run", topic["name"], started, metrics)
-                logger.info("Digest run %s: %s", topic["name"], metrics)
-        await self.flush(allowed=delivery_allowed)
+        return run
 
     def post_mode(self, topic: dict) -> str:
         """``combined`` (all stories in one post) or ``individual`` (one post each)."""
@@ -807,7 +554,13 @@ class DigestPipeline:
         waiting: list[dict] = []
         for article in articles:
             source = self.source_config.get(article.get("source_url", ""), {})
-            if source.get("share") is False:
+            # share_when: only stories whose facts meet it are offered (e.g.
+            # Australian leak listings); otherwise share: false keeps them all out.
+            if "share_when" in source:
+                shared = facts_match(article, source.get("share_when"))
+            else:
+                shared = source.get("share") is not False
+            if not shared:
                 await self.store.acall("route", article["id"], [], "unshared")
                 continue
             metrics["considered"] += 1
