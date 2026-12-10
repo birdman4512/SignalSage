@@ -42,7 +42,7 @@ HELP_TEXT = """\
 
 *OSINT*
 • `!osint email <address>` — breach check via Have I Been Pwned
-• `!osint domain <domain>` — crt.sh cert transparency + WHOIS age + passive DNS
+• `!osint domain <domain>` — certificate transparency + WHOIS age + passive DNS
 • `!osint ip <address>` — passive DNS lookup for an IP address
 • `!osint asn <AS1234>` — BGPView ASN lookup (prefixes, IP ranges, org info)
 
@@ -397,7 +397,7 @@ async def handle_digest_command(
 _OSINT_USAGE = (
     "Usage:\n"
     "• `!osint email <address>` — breach check\n"
-    "• `!osint domain <domain>` — crt.sh + WHOIS age + passive DNS\n"
+    "• `!osint domain <domain>` — cert transparency + WHOIS age + passive DNS\n"
     "• `!osint ip <address>` — passive DNS\n"
     "• `!osint asn <AS1234>` — BGPView ASN info\n"
 )

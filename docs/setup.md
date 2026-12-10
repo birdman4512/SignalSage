@@ -153,7 +153,7 @@ Both Slack and Discord use the `!` prefix. On Slack you can also mention the bot
 | Command | Description |
 |---|---|
 | `!osint email <address>` | Have I Been Pwned breach check for an email |
-| `!osint domain <domain>` | crt.sh cert transparency + WHOIS age + passive DNS |
+| `!osint domain <domain>` | certificate transparency + WHOIS age + passive DNS |
 | `!osint ip <address>` | CIRCL passive DNS lookup for an IP |
 | `!osint asn <AS1234>` | BGPView ASN lookup (prefixes, IP ranges, org info) |
 
@@ -217,7 +217,7 @@ The `!osint` commands use these additional providers:
 
 | Provider | Key required? | Notes | Sign up |
 |---|---|---|---|
-| **crt.sh** | No | Cert transparency for `!osint domain` | automatic |
+| **Cert Transparency** | No | Certificates and subdomains for `!osint domain`: Cert Spotter, falling back to crt.sh (optional `CERTSPOTTER_API_KEY` lifts Cert Spotter's anonymous limit) | automatic |
 | **WHOIS Age** | Optional (`WHOISXML_API_KEY`) | Falls back to free RDAP | [whoisxmlapi.com](https://whoisxmlapi.com/) |
 | **CIRCL PDNS** | Yes (`CIRCL_PDNS_KEY`) | Format `user:password`. Used by `!osint domain` and `!osint ip`. | [circl.lu/services/passive-dns/](https://www.circl.lu/services/passive-dns/) |
 | **HIBP** | Yes (`HIBP_API_KEY`) | ~$3.50/month. Used by `!osint email`. | [haveibeenpwned.com/API/Key](https://haveibeenpwned.com/API/Key) |
