@@ -1,9 +1,11 @@
 """Cheap, explainable relevance and conservative story deduplication."""
 
+import functools
 import hashlib
 import json
 import re
 import time
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 _TRACKING_PARAMS = frozenset(
@@ -164,14 +166,61 @@ def _developments(title: str) -> set[str]:
     return {name for name, pattern in _DEVELOPMENTS.items() if pattern.search(title)}
 
 
+def _headline_words(text: str) -> frozenset[str]:
+    return frozenset(
+        w for w in re.findall(r"\w+", text.lower()) if len(w) > 2 and w not in _STOPWORDS
+    )
+
+
+def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+    return len(left & right) / len(left | right) if left and right else 0.0
+
+
 def _headline_overlap(x: str, y: str) -> float:
     """Share of meaningful headline words in common (Jaccard)."""
+    return _jaccard(_headline_words(x), _headline_words(y))
 
-    def words(text: str) -> set[str]:
-        return {w for w in re.findall(r"\w+", text.lower()) if len(w) > 2 and w not in _STOPWORDS}
 
-    left, right = words(x), words(y)
-    return len(left & right) / len(left | right) if left and right else 0.0
+class _StoryKey(NamedTuple):
+    link: str
+    edits_not_updates: bool
+    title: str
+    cves: frozenset[str]
+    developments: frozenset[str]
+    numbers: frozenset[str]
+    headline: frozenset[str]
+    title_words: frozenset[str]
+    summary_words: frozenset[str]
+
+
+@functools.lru_cache(maxsize=32768)
+def _story_key(link: str, title: str, summary: str) -> _StoryKey:
+    """What ``similar_story`` compares, worked out once per story.
+
+    A publish run compares every candidate with every recent delivery and every
+    other candidate: millions of calls for a 1,400-story topic, which took
+    7-15 minutes on the e2-micro while recomputing these for both sides each time.
+    """
+    canonical = canonical_url(link)
+    host = urlsplit(canonical).hostname or ""
+    title = title.lower()
+    return _StoryKey(
+        link=canonical,
+        edits_not_updates=any(host == h or host.endswith("." + h) for h in _EDITS_ARE_NOT_UPDATES),
+        title=title,
+        cves=frozenset(extract_cves(title)),
+        developments=frozenset(_developments(title)),
+        numbers=frozenset(re.findall(r"\d+", title)),
+        headline=_headline_words(title),
+        title_words=frozenset(re.findall(r"\w+", title)),
+        summary_words=frozenset(re.findall(r"\w+", summary.lower())),
+    )
+
+
+def _key(item: dict) -> _StoryKey:
+    return _story_key(
+        str(item.get("link") or ""), str(item.get("title") or ""), str(item.get("summary") or "")
+    )
 
 
 def similar_story(
@@ -182,30 +231,26 @@ def similar_story(
 ) -> bool:
     """Only collapse close headlines AND content, the same CVE with no new development,
     or a near-identical embedding with a largely shared headline."""
-    title_a, title_b = str(a.get("title", "")).lower(), str(b.get("title", "")).lower()
+    key_a, key_b = _key(a), _key(b)
     # Different versions of the same URL are updates, not syndication duplicates —
     # except on forum hosts, where a changed post is an edit rather than news
     # (measured: ~8% of Reddit posts change within a day), so re-posting it
     # would just repeat a story already sent.
-    link = canonical_url(a.get("link", ""))
-    if link == canonical_url(b.get("link", "")):
-        host = urlsplit(link).hostname or ""
-        if any(host == h or host.endswith("." + h) for h in _EDITS_ARE_NOT_UPDATES):
+    if key_a.link == key_b.link:
+        if key_a.edits_not_updates:
             return True
         return a.get("version") == b.get("version")
-    cves_a = extract_cves(title_a)
-    cves_b = extract_cves(title_b)
-    if cves_a and cves_b:
-        if not cves_a & cves_b:
+    if key_a.cves and key_b.cves:
+        if not key_a.cves & key_b.cves:
             return False  # different vulnerabilities, however alike the wording
         ts_a = a.get("published_ts") or a.get("collected")
         ts_b = b.get("published_ts") or b.get("collected")
         recent = ts_a is None or ts_b is None or abs(float(ts_a) - float(ts_b)) <= 48 * 3600
         # "CVE-X disclosed" and "CVE-X now exploited" share a CVE but the second
         # is news; only collapse when neither reports a development the other lacks.
-        if recent and _developments(title_a) == _developments(title_b):
+        if recent and key_a.developments == key_b.developments:
             return True
-    if set(re.findall(r"\d+", title_a)) != set(re.findall(r"\d+", title_b)):
+    if key_a.numbers != key_b.numbers:
         return False
     # Embeddings alone over-match (measured on live data: two different Chrome
     # CVEs at 0.95, two unrelated breaches at 0.86), so a near-identical meaning
@@ -213,19 +258,42 @@ def similar_story(
     if (
         vec_a
         and vec_b
+        and _jaccard(key_a.headline, key_b.headline) >= 0.3
         and _cosine(vec_a, vec_b) >= _SAME_STORY_SIMILARITY
-        and _headline_overlap(title_a, title_b) >= 0.3
     ):
         return True
-
-    def similarity(x, y):
-        left, right = set(re.findall(r"\w+", x.lower())), set(re.findall(r"\w+", y.lower()))
-        return len(left & right) / len(left | right) if left and right else 0
-
     return (
-        similarity(title_a, title_b) >= 0.8
-        and similarity(a.get("summary", ""), b.get("summary", "")) >= 0.7
+        _jaccard(key_a.title_words, key_b.title_words) >= 0.8
+        and _jaccard(key_a.summary_words, key_b.summary_words) >= 0.7
     )
+
+
+_MAGNITUDES = {
+    "thousand": 1e3, "k": 1e3,
+    "million": 1e6, "mil": 1e6, "mn": 1e6, "m": 1e6,
+    "billion": 1e9, "bn": 1e9, "b": 1e9,
+}  # fmt: skip
+# "1.2 million customers", "5m users", "273,905,108 breached accounts": a count
+# of people or records, with at most two words before the noun. Money ("$5
+# million") and years don't count: the number must be followed by such a noun.
+_AFFECTED_RE = re.compile(
+    r"(?<![\w$£€.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*"
+    r"(thousand|million|billion|mil|mn|bn|k|m|b)?\b"
+    r"(?:\s+[a-z][\w'-]*){0,2}?\s+"
+    r"(?:customers?|users?|accounts?|records?|patients?|members?|clients?|individuals?"
+    r"|people|persons|australians?|subscribers?|students?|employees?|citizens?"
+    r"|residents?|voters?|e-?mail addresses|addresses|identities|passwords|profiles)\b",
+    re.I,
+)
+
+
+def affected_count(text: str) -> int:
+    """The largest count of affected people or records *text* states, else 0."""
+    best = 0.0
+    for number, magnitude in _AFFECTED_RE.findall(text or ""):
+        value = float(number.replace(",", "")) * _MAGNITUDES.get(magnitude.lower(), 1)
+        best = max(best, value)
+    return int(best)
 
 
 def score_article(

@@ -20,6 +20,41 @@ filter:                           # a tracker's stated country is trusted; else 
 summarize: facts                  # card from the listing's facts; no model call
 enrich: [hibp_domain]             # breaches HIBP holds for the victim's domain, when known
 repost_window_hours: 336          # one post per victim per 14 days, whichever trackers list it
-# Victims naming one of these also go to digest.urgent.channel (quiet hours apply):
-urgent_keywords: []               # e.g. ["Hospital", "Health", "Council", "Government", "Bank"]
+# Victims naming one of these (in the name or domain) also go to
+# digest.urgent.channel, #general, as well as here. Quiet hours apply. Whole-word
+# matches, plural and -ing forms included: "gov" matches health.gov.au.
+urgent_keywords:
+  # Banking and finance
+  - "Bank"
+  - "Banking"
+  - "Credit Union"
+  - "Building Society"
+  - "Mutual"
+  - "Finance"
+  - "Financial"
+  - "Lending"
+  - "Loans"
+  - "Mortgage"
+  - "Credit"
+  - "Wealth"
+  - "Superannuation"
+  - "Super Fund"
+  - "Insurance"
+  - "Insurer"
+  - "Payments"
+  # Government
+  - "Government"
+  - "Gov"
+  - "Council"
+  - "Shire"
+  - "City of"
+  - "Department"
+  - "Ministry"
+  - "Commonwealth"
+  - "Federal"
+  - "Agency"
+  - "Authority"
+  - "Police"
+  - "Treasury"
+  - "Parliament"
 digest_channel: "${BREACHES_CHANNEL:-#breaches}"

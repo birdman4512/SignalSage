@@ -9,6 +9,7 @@ import pytest
 
 from signalsage.config import ConfigError, validate_config
 from signalsage.digest.pipeline import DigestPipeline
+from signalsage.digest.ranking import affected_count
 from signalsage.digest.store import ArticleStore
 from signalsage.digest.watch import WatchKeywords
 from signalsage.scheduler import DigestScheduler
@@ -126,6 +127,46 @@ async def test_urgent_pass_checks_topics_respects_opt_out_and_topic_terms(tmp_pa
 
     assert [(c, s["items"][0]["headline"]) for c, s, _ in sent] == [
         ("#general", "Severe geomagnetic storm hits CVE-2026-0001 radios")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [
+        ("DoorDash - 273,905,108 breached accounts", 273_905_108),
+        ("Retailer says 1.2 million customers affected", 1_200_000),
+        ("Hackers stole data of 5m users", 5_000_000),
+        ("2.3bn records exposed", 2_300_000_000),
+        ("70,000 customers affected", 70_000),
+        ("Gang demands a $5 million ransom", 0),
+        ("In 2024 customers complained", 2024),
+    ],
+)
+def test_affected_count_reads_people_and_records_not_money(text, count):
+    assert affected_count(text) == count
+
+
+async def test_urgent_pass_takes_stories_over_the_topic_minimum_affected(tmp_path):
+    pipeline, store, sent = make(tmp_path, {"urgent": {**URGENT, "alert_keywords": []}})
+    breaches = {**TOPIC, "name": "Breaches", "alert_min_affected": 1_000_000}
+    world = {**TOPIC, "name": "World"}  # no minimum: counts alone never alert
+    for topic in (breaches, world):
+        pipeline.keywords.seed_defaults(topic["name"], ["CVE"], [])
+    store.ingest(
+        "Breaches",
+        SOURCE,
+        [
+            story(1, "CVE-2026-0001 breach exposes 1.2 million customers"),
+            story(2, "CVE-2026-0002 breach: 70,000 customers affected"),
+            story(3, "CVE-2026-0003 gang demands $5 million ransom"),
+        ],
+    )
+    store.ingest("World", SOURCE, [story(4, "CVE-2026-0004 floods displace 2 million people")])
+
+    await _scheduler(pipeline, store, [breaches, world])._urgent_pass()
+
+    assert [(c, s["items"][0]["headline"]) for c, s, _ in sent] == [
+        ("#general", "CVE-2026-0001 breach exposes 1.2 million customers")
     ]
 
 

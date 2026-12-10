@@ -19,6 +19,7 @@ Register a new stage with ``@stage("name")``; it receives the run.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -30,7 +31,7 @@ from typing import Any
 from signalsage.llm.base import LLMRateLimitError
 
 from .enrichers import facts_text
-from .ranking import contains, score_article, semantic_feedback_bonus, similar_story
+from .ranking import affected_count, contains, score_article, semantic_feedback_bonus, similar_story
 from .summarizer import SummaryValidationError, excerpt_summary
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,12 @@ def facts_match(article: dict, criteria: dict | None) -> bool:
 @stage("dedupe")
 async def dedupe(run: Run) -> None:
     """Drop stories every destination (or the urgent channel) already has."""
+    # Candidates x recent deliveries comparisons: CPU work, kept off the event
+    # loop so Slack and the health server stay responsive on a large topic.
+    run.candidates = await asyncio.to_thread(_dedupe, run)
+
+
+def _dedupe(run: Run) -> list[dict]:
     keep = []
     for article in run.candidates:
         art_vec = run.cand_vecs.get(article["id"])
@@ -182,7 +189,7 @@ async def dedupe(run: Run) -> None:
             run.metrics["deduplicated"] += 1
             continue
         keep.append(article)
-    run.candidates = keep
+    return keep
 
 
 @stage("filter")
@@ -229,22 +236,41 @@ async def score(run: Run) -> None:
     run.candidates = keep
 
 
+def alert_min_affected(topic: dict, urgent_route: bool) -> int:
+    """The topic's ``alert_min_affected``: a story stating at least this many
+    affected people or records alerts as if it named an alert term.
+
+    Like ``alert_keywords``, a watch topic's applies to its own alerts, not the
+    global urgent route (which it joins only through ``urgent_keywords``).
+    """
+    if urgent_route and topic.get("watch_mode"):
+        return 0
+    return int(topic.get("alert_min_affected") or 0)
+
+
 @stage("alert")
 async def alert(run: Run) -> None:
-    """Urgent runs keep only new stories that name an alert term.
+    """Urgent runs keep only new stories that name an alert term, or that state
+    at least ``alert_min_affected`` affected people or records.
 
-    A watch topic with a ``filter`` and no alert terms alerts on every story
-    the filter passes: the filter is its alert criterion.
+    A watch topic with a ``filter`` and no alert criteria alerts on every story
+    the filter passes: the filter is its alert criterion. A leak listing's
+    domain counts as text, so ``.gov.au`` victims match "gov".
     """
     if not run.urgent:
         return
     terms = run.alert_terms if run.alert_terms is not None else run.topic.get("alert_keywords")
-    if not terms and run.topic.get("filter") and not run.urgent_route:
+    minimum = alert_min_affected(run.topic, run.urgent_route)
+    if not terms and not minimum and run.topic.get("filter") and not run.urgent_route:
         return
     keep = []
     for article in run.candidates:
-        text = article["title"] + " " + article.get("summary", "")
-        if not terms or not any(contains(text, term) for term in terms):
+        facts = article.get("facts") or {}
+        text = " ".join(
+            str(v) for v in (article["title"], article.get("summary"), facts.get("domain")) if v
+        )
+        named = any(contains(text, term) for term in terms or [])
+        if not named and not (minimum and affected_count(text) >= minimum):
             continue
         # Urgent means new: older matches wait for the normal digest.
         when = article.get("published_ts") or article.get("collected") or run.started
@@ -257,6 +283,10 @@ async def alert(run: Run) -> None:
 @stage("cluster")
 async def cluster(run: Run) -> None:
     """Rank, then fold stories about the same event into their best version."""
+    run.clustered = await asyncio.to_thread(_cluster, run)
+
+
+def _cluster(run: Run) -> list[dict]:
     ranked = sorted(
         run.candidates,
         key=lambda a: (a["relevance_score"], a.get("published_ts") or 0),
@@ -288,7 +318,7 @@ async def cluster(run: Run) -> None:
         else:
             clustered.append(article)
     clustered.sort(key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True)
-    run.clustered = clustered
+    return clustered
 
 
 @stage("select")

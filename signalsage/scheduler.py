@@ -15,6 +15,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from signalsage.digest.pipeline import DigestPipeline
 from signalsage.digest.routing import SHARED_TOPIC
+from signalsage.digest.stages import alert_min_affected
 from signalsage.digest.store import ArticleStore
 from signalsage.digest.watch import WatchKeywords
 
@@ -214,7 +215,8 @@ class DigestScheduler:
 
         A story qualifies when it passes its topic's normal relevance selection
         AND contains an alert keyword (``digest.urgent.alert_keywords`` plus the
-        topic's own ``alert_keywords`` and ``urgent_keywords``). Watch-mode topics
+        topic's own ``alert_keywords`` and ``urgent_keywords``) or states at least
+        the topic's ``alert_min_affected`` people or records. Watch-mode topics
         post their own alerts, and join only with their ``urgent_keywords``
         (e.g. leak listings naming a hospital); a topic opts out with ``urgent: false``. At most ``max_per_day`` stories
         in any 24 hours; beyond that they wait for their normal digest. Quiet
@@ -236,7 +238,7 @@ class DigestScheduler:
                 terms = own
             else:
                 terms = list(dict.fromkeys([*base, *(topic.get("alert_keywords") or []), *own]))
-            if not terms:
+            if not terms and not alert_min_affected(topic, urgent_route=True):
                 continue
             since = time.time() - 86400
             sent = max(
