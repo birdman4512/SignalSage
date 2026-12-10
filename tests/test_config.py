@@ -200,3 +200,14 @@ def test_digest_channel_accepts_platform_mapping():
     validate_config({"digest": {"urgent": {"channel": {"slack": "#gen", "discord": 999}}}})
     with pytest.raises(ConfigError, match="unknown platform"):
         validate_digests({"topics": [{**topic, "digest_channel": {"teams": "x"}}]})
+
+
+def test_repost_window_hours_must_be_non_negative():
+    from signalsage.config import ConfigError, validate_config
+
+    validate_config({"digest": {"repost_window_hours": 0}})
+    validate_config({"digest": {"repost_window_hours": 12.5}})
+    with pytest.raises(ConfigError, match="repost_window_hours"):
+        validate_config({"digest": {"repost_window_hours": -1}})
+    with pytest.raises(ConfigError, match="repost_window_hours"):
+        validate_config({"digest": {"repost_window_hours": "24"}})

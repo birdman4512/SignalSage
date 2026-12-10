@@ -78,8 +78,9 @@ def validate_config(config: dict) -> dict:
         ):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}")
-        if "max_per_source" in digest:
-            _positive_number(digest["max_per_source"], "digest.max_per_source", allow_zero=True)
+        for key in ("max_per_source", "repost_window_hours"):
+            if key in digest:
+                _positive_number(digest[key], f"digest.{key}", allow_zero=True)
         if "gemini_fallback_models" in digest:
             fallbacks = digest["gemini_fallback_models"]
             if not isinstance(fallbacks, list) or not all(
