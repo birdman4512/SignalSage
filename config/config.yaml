@@ -85,6 +85,7 @@ digest:
   collection_minutes: 15           # collection continues through quiet hours
   bootstrap_days: 7                # initial install only; checkpoints survive restarts
   max_article_age_days: 8          # never post stories collected/published longer ago than this
+  repost_window_hours: 24          # a revised page (same URL) re-posts only after this long (0 = every revision)
   transcript_wait_days: 4          # hold an episode this long for its published transcript (source transcript_url)
   transcribe_podcasts: true        # Gemini transcribes shortlisted episodes (<= ~1 h of audio)
   # Reddit Data API (optional). Needs an approved app: Reddit requires a request

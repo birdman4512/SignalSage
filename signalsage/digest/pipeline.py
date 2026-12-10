@@ -382,6 +382,8 @@ class DigestPipeline:
                 destinations = self.destinations(topic, override_channel)
             if not destinations:
                 return
+            # A revised version of a page posted within this window isn't re-posted.
+            repost_hours = float(self.settings.get("repost_window_hours", 24))
             # A story already sent to the urgent channel isn't repeated by digests.
             urgent_seen = []
             if not urgent:
@@ -389,7 +391,9 @@ class DigestPipeline:
                 if route_channel:
                     for dest, _, _ in self.destinations({"digest_channel": route_channel}):
                         if dest not in {d for d, _, _ in destinations}:
-                            urgent_seen.append(await self.store.acall("reservations", dest))
+                            urgent_seen.append(
+                                await self.store.acall("reservations", dest, repost_hours)
+                            )
             include, exclude = self.keywords.get(topic["name"])
             sources_by_url = {
                 **self.source_config,
@@ -408,7 +412,8 @@ class DigestPipeline:
             metrics["candidates"] = len(candidates)
             # Safe to snapshot: _publish_lock serialises every enqueue.
             reservations = {
-                dest: await self.store.acall("reservations", dest) for dest, _, _ in destinations
+                dest: await self.store.acall("reservations", dest, repost_hours)
+                for dest, _, _ in destinations
             }
             embed_key = getattr(self.summarizer, "embedding_key", None)
             cand_vecs: dict[str, list[float]] = {}

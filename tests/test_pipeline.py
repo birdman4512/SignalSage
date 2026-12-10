@@ -116,20 +116,55 @@ async def test_pending_delivery_reserves_article_across_topics(tmp_path):
     assert pipeline.summarizer.summarize_article.await_count == 1
 
 
-async def test_same_url_with_changed_facts_is_an_update(tmp_path):
+UPDATED = {
+    **ARTICLE,
+    "summary": "CVE-2026-1234 is now actively exploited. A second patch was released.",
+}
+
+
+def age_deliveries(pipeline, hours):
+    with pipeline.store.connect() as db:
+        db.execute("UPDATE outbox SET created=created-?", (hours * 3600,))
+
+
+async def test_same_url_revision_waits_for_repost_window(tmp_path):
     pipeline, dest = make_pipeline(tmp_path)
     ingest(pipeline)
     await pipeline.publish(TOPIC, 5)
-    ingest(
-        pipeline,
-        {
-            **ARTICLE,
-            "summary": "CVE-2026-1234 is now actively exploited. A second patch was released.",
-        },
-    )
+    ingest(pipeline, UPDATED)
+    await pipeline.publish(TOPIC, 5)
+    assert len(dest.messages) == 1  # a revision within 24 h is held back
+    age_deliveries(pipeline, 25)
+    await pipeline.publish(TOPIC, 5)
+    assert len(dest.messages) == 2  # after the window, the update posts
+    assert pipeline.summarizer.summarize_article.await_count == 2
+
+
+async def test_same_url_revision_held_back_across_topics(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    other = {**TOPIC, "name": "Research"}
+    ingest(pipeline)
+    await pipeline.publish(TOPIC, 5)
+    ingest(pipeline, UPDATED, topic=other)
+    await pipeline.publish(other, 5)
+    assert len(dest.messages) == 1
+    # Another destination hasn't had the story, so it still gets it.
+    await pipeline.publish(other, 5, override_channel="C456")
+    assert len(dest.messages) == 2
+
+
+async def test_repost_window_is_configurable(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.settings["repost_window_hours"] = 48
+    ingest(pipeline)
+    await pipeline.publish(TOPIC, 5)
+    ingest(pipeline, UPDATED)
+    age_deliveries(pipeline, 25)
+    await pipeline.publish(TOPIC, 5)
+    assert len(dest.messages) == 1
+    pipeline.settings["repost_window_hours"] = 0  # 0: every revision posts
     await pipeline.publish(TOPIC, 5)
     assert len(dest.messages) == 2
-    assert pipeline.summarizer.summarize_article.await_count == 2
 
 
 async def test_canonical_tracking_urls_do_not_duplicate(tmp_path):
