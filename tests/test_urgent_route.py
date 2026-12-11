@@ -222,3 +222,34 @@ async def test_daily_cap_goes_to_highest_ranked_topic(tmp_path):
     await _scheduler(pipeline, store, [TOPIC, preferred])._urgent_pass()
 
     assert [digest["items"][0]["headline"] for _, digest, _ in sent] == ["Acme VPN CVE zero-day"]
+
+
+async def test_one_failing_topic_does_not_stop_other_urgent_stories(tmp_path):
+    pipeline, store, sent = make(tmp_path)
+    broken = {**TOPIC, "name": "Broken"}
+    for topic in (TOPIC, broken):
+        pipeline.keywords.seed_defaults(topic["name"], ["CVE"], [])
+    store.ingest(TOPIC["name"], SOURCE, [story(1, "CVE-2026-0001 zero-day")])
+    start_run = pipeline._start_run
+
+    async def flaky(topic, *args, **kwargs):
+        if topic["name"] == "Broken":
+            raise RuntimeError("bad topic")
+        return await start_run(topic, *args, **kwargs)
+
+    pipeline._start_run = flaky
+    await _scheduler(pipeline, store, [broken, TOPIC])._urgent_pass()
+    assert [d["items"][0]["headline"] for _, d, _ in sent] == ["CVE-2026-0001 zero-day"]
+
+
+async def test_urgent_pass_can_be_limited_to_one_topic(tmp_path):
+    pipeline, store, sent = make(tmp_path)
+    other = {**TOPIC, "name": "Other"}
+    for topic in (TOPIC, other):
+        pipeline.keywords.seed_defaults(topic["name"], ["CVE"], [])
+    store.ingest(TOPIC["name"], SOURCE, [story(1, "CVE-2026-0001 zero-day")])
+    store.ingest("Other", SOURCE, [story(2, "CVE-2026-0002 zero-day")])
+    scheduler = _scheduler(pipeline, store, [TOPIC, other])
+
+    await scheduler._urgent_pass(only=other)
+    assert [d["items"][0]["headline"] for _, d, _ in sent] == ["CVE-2026-0002 zero-day"]

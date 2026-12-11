@@ -382,28 +382,27 @@ class DigestPipeline:
                 logger.info("Digest run %s: %s", topic["name"], metrics)
         await self.flush(allowed=delivery_allowed)
 
-    async def publish_shortlist(
+    async def publish_urgent(
         self,
         topics: list[tuple[dict, list[str] | None]],
         channel: str,
         limit: int,
         delivery_allowed: Callable,
-        *,
-        urgent: bool = False,
     ) -> None:
-        """Rank qualifying stories together before spending summary or delivery slots."""
+        """The urgent route: rank every topic's qualifying stories together, then
+        spend what's left of the rolling 24 h cap (*limit*) on the best ones."""
         async with self._publish_lock:
             if not delivery_allowed():
                 return
-            if urgent:
-                destinations = self.destinations({"digest_channel": channel})
-                since = time.time() - 86400
-                counts = [
-                    await self.store.acall("urgent_count", destination, since)
-                    for destination, _, _ in destinations
-                ]
-                limit -= max(counts, default=0)
+            destinations = self.destinations({"digest_channel": channel})
+            since = time.time() - 86400
+            counts = [
+                await self.store.acall("urgent_count", destination, since)
+                for destination, _, _ in destinations
+            ]
+            limit -= max(counts, default=0)
             if limit <= 0:
+                logger.info("Urgent cap reached; the rest wait for their digests")
                 return
 
             ranked: list[tuple[tuple[float, float], dict, Run]] = []
@@ -412,22 +411,17 @@ class DigestPipeline:
                 stages = topic_stages(topic)
                 if "summarize" not in stages or "enqueue" not in stages:
                     continue
-                run = await self._start_run(
-                    topic,
-                    limit,
-                    None,
-                    None,
-                    urgent,
-                    terms,
-                    channel if urgent else None,
-                    personalized=not urgent,
-                )
-                if run is None:
+                try:
+                    run = await self._start_run(topic, limit, None, None, True, terms, channel)
+                    if run is None:
+                        continue
+                    run.defer_preparation = True
+                    for name in stages[: stages.index("summarize")]:
+                        await STAGES[name](run)
+                except Exception:
+                    # One broken topic mustn't stop the others' urgent stories.
+                    logger.exception("Urgent check failed for %s", topic["name"])
                     continue
-                run.personalized = not urgent
-                run.defer_preparation = True
-                for name in stages[: stages.index("summarize")]:
-                    await STAGES[name](run)
                 rank = rank_key(run, now)
                 ranked.extend((rank(article), article, run) for article in run.selected)
                 run.selected = []
@@ -451,25 +445,11 @@ class DigestPipeline:
             runs = {run.topic["name"]: run for _, run in chosen}
             for run in runs.values():
                 await STAGES["summarize"](run)
-            if urgent:
-                # Keep the original topic and presentation for urgent cards.
-                for article, run in chosen:
-                    run.selected = [article]
-                    if delivery_allowed():
-                        await STAGES["enqueue"](run)
-            elif chosen:
-                first = chosen[0][1]
-                first.selected = [
-                    {**article, "delivery_topic": topic_run.topic["name"]}
-                    for article, topic_run in chosen
-                ]
-                first.topic = {"name": "News", "post_mode": "combined"}
-                for _, run in chosen[1:]:
-                    first.cand_vecs.update(run.cand_vecs)
-                    first.recent_vecs.update(run.recent_vecs)
-                first.metrics["seconds"] = round(time.time() - now, 3)
-                await STAGES["enqueue"](first)
-                await self.store.acall("record_run", "News", now, first.metrics)
+            # One post per story, each under its own topic and presentation.
+            for article, run in chosen:
+                run.selected = [article]
+                if delivery_allowed():
+                    await STAGES["enqueue"](run)
         await self.flush(allowed=delivery_allowed)
 
     async def _start_run(
@@ -481,8 +461,6 @@ class DigestPipeline:
         urgent,
         alert_terms,
         channel,
-        *,
-        personalized=False,
     ) -> Run | None:
         """Everything a run's stages share: destinations, reservations, profile, candidates."""
         urgent_route = channel is not None
@@ -525,8 +503,6 @@ class DigestPipeline:
         key_parts: list = [profile, include, exclude]
         if topic.get("filter"):
             key_parts.append(topic["filter"])  # a new filter reconsiders rejections
-        if personalized:
-            key_parts.append("personalized shortlist v1")
         profile_key = fingerprint(key_parts)
         candidates = await self.store.acall(
             "candidates",

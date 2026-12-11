@@ -88,17 +88,6 @@ def validate_config(config: dict) -> dict:
             ):
                 raise ConfigError("digest.gemini_fallback_models must be a list of model names")
         _post_mode(digest.get("post_mode"), "digest.post_mode")
-        news = digest.get("news_shortlist")
-        if news is not None and news is not False:
-            if not isinstance(news, dict) or not str(news.get("channel") or "").strip():
-                raise ConfigError("digest.news_shortlist.channel is required")
-            try:
-                CronTrigger.from_crontab(str(news.get("schedule") or ""), timezone=timezone)
-            except (TypeError, ValueError) as exc:
-                raise ConfigError("digest.news_shortlist.schedule is invalid") from exc
-            count = news.get("top_stories_count", 5)
-            if type(count) is not int or not 1 <= count <= 20:
-                raise ConfigError("digest.news_shortlist.top_stories_count must be 1–20")
         routing = digest.get("routing")
         if routing is not None and routing is not False:
             if not isinstance(routing, dict):

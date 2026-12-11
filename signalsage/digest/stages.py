@@ -82,7 +82,7 @@ class Run:
     recent_vecs: dict = field(default_factory=dict)
     liked_vecs: list = field(default_factory=list)
     disliked_vecs: list = field(default_factory=list)
-    personalized: bool = False
+    # The urgent route ranks topics together, then prepares only the winners.
     defer_preparation: bool = False
     clustered: list[dict] = field(default_factory=list)
     selected: list[dict] = field(default_factory=list)
@@ -246,17 +246,7 @@ async def score(run: Run) -> None:
             # An earlier run's model said relevant, but it missed the cut then.
             value = run.threshold
             reasons.append("Judged relevant in an earlier run")
-        if run.personalized:
-            interest_score = 0.0
-            if any(run.profile.get(key) for key in ("topics", "products", "geography")):
-                interest_score, _, _ = score_article(article, run.profile, [], [])
-            article["interest_score"] = interest_score
-            # Only independent interest evidence or a previous relevance verdict
-            # can bypass review. A topic keyword alone nominates the story.
-            article["needs_judge"] = interest_score < run.threshold and not article.get(
-                "judged_relevant"
-            )
-        if veto or (value <= 0 and not run.personalized):
+        if veto or value <= 0:
             await run.reject(article, value, reasons)
             continue
         article.update(relevance_score=value, reasons=reasons)
@@ -334,10 +324,7 @@ def rank_key(run: Run, now: float):
     def key(article: dict) -> tuple[float, float]:
         seen = article.get("published_ts") or article.get("collected") or now
         days = max(0.0, now - float(seen)) / 86400
-        seen_score = article.get("interest_score", article["relevance_score"])
-        if run.personalized:
-            seen_score += min(0.75, max(0.0, article["relevance_score"]) / 10)
-        return (seen_score - per_day * days, float(seen))
+        return (article["relevance_score"] - per_day * days, float(seen))
 
     return key
 
@@ -404,29 +391,8 @@ async def select(run: Run) -> None:
     window: list[dict] = []
     deferred_source: list[dict] = []
     source_counts: dict[str, int] = {}
-    # Reserve one review slot for a recent story without a literal match.
-    discovery = (
-        next(
-            (
-                a
-                for a in sorted(
-                    run.clustered,
-                    key=lambda a: a.get("published_ts") or a.get("collected") or 0,
-                    reverse=True,
-                )
-                if a["relevance_score"] <= 0
-                and time.monotonic() >= p._generation_retry.get(a["id"], 0)
-            ),
-            None,
-        )
-        if run.personalized
-        else None
-    )
-    window_limit = run.top_n * 2 - int(discovery is not None)
     for article in run.clustered:
-        if article is discovery:
-            continue
-        if len(window) >= window_limit:
+        if len(window) >= run.top_n * 2:
             break
         if time.monotonic() < p._generation_retry.get(article["id"], 0):
             continue
@@ -438,22 +404,14 @@ async def select(run: Run) -> None:
         if src_key:
             source_counts[src_key] = source_counts.get(src_key, 0) + 1
     for article in deferred_source:
-        if len(window) >= window_limit:
+        if len(window) >= run.top_n * 2:
             break
         window.append(article)
-    if discovery is not None:
-        window.append(discovery)
-    borderline = [a for a in window if a.get("needs_judge", a["relevance_score"] < run.threshold)]
+    borderline = [a for a in window if a["relevance_score"] < run.threshold]
     judge_ids = {a["id"] for a in borderline}
     verdicts: dict = {}
     if borderline and p.summarizer is not None:
         judge_profile = {**run.profile, "keywords": run.include, "topic_name": run.topic["name"]}
-        if run.personalized:
-            judge_profile["selection_goal"] = (
-                "Select stories with a concrete new development the reader would want to notice. "
-                "Topic keywords are hints. If personal interests are supplied, look for specific "
-                "impact or a substantive connection to them. Reject incidental mentions."
-            )
         if run.topic.get("description"):
             judge_profile["topic_description"] = str(run.topic["description"]).strip()
         if hasattr(run.store, "recent_feedback_headlines"):

@@ -25,9 +25,7 @@ Collect feeds every 15 minutes, including overnight
   → persist exact outgoing messages, deliver on schedule, retry failures
 ```
 
-Scheduled topics configured for `#news` share one **News** digest at 9am and 3pm in `digest.timezone`, subject to active hours. Each digest has up to five stories ranked across those topics. Match the shortlist to another channel, change its schedule or size, or set `digest.news_shortlist: false` in `config/config.local.yaml` to restore independent topic schedules. Individual topics are still available via `!digest <topic>`.
-
-Independent topic runs post **one message** per topic: numbered stories with a headline link, source and a short summary, then an *Also* list of the next `headline_count` (default 5) confident matches as headline-only links (no model cost). A story shown only as a headline link isn't used up: a later run can still give it a full summary, but it's never a headline link twice. It competes with the new stories like any other, so the older it gets the less likely it is to win, and if it does its summary is marked _🕒 earlier headline_. A story posted a day or more after it appeared is marked _🕒 N days old_. Stories that miss a run stay candidates for later runs, for up to `max_article_age_days` (8): ranking subtracts `age_penalty_per_day` (0.5) per day of age, so a leftover still competes but fresh news wins a close call, and one the model already judged relevant isn't judged again. Set `post_mode: individual` (globally under `digest`, or per topic) to post each story as its own message instead, with the *Also* list on the last one; the default is `combined`. React with a story's number (1️⃣–🔟) to rate it useful; that adjusts source rankings. Slack needs the `reactions:read`/`reactions:write` scopes and `reaction_added`/`reaction_removed` events; Discord needs Add Reactions. `SEED_VOTE_REACTIONS=false` stops the bot pre-adding the number reactions.
+Each run posts **one message** per topic: numbered stories with a headline link, source and a short summary, then an *Also* list of the next `headline_count` (default 5) confident matches as headline-only links (no model cost). A story shown only as a headline link isn't used up: a later run can still give it a full summary, but it's never a headline link twice. It competes with the new stories like any other, so the older it gets the less likely it is to win, and if it does its summary is marked _🕒 earlier headline_. A story posted a day or more after it appeared is marked _🕒 N days old_. Stories that miss a run stay candidates for later runs, for up to `max_article_age_days` (8): ranking subtracts `age_penalty_per_day` (0.5) per day of age, so a leftover still competes but fresh news wins a close call, and one the model already judged relevant isn't judged again. The busy news topics post every two hours through the working day, 3 stories and 3 headline links each. Set `post_mode: individual` (globally under `digest`, or per topic) to post each story as its own message instead, with the *Also* list on the last one; the default is `combined`. React with a story's number (1️⃣–🔟) to rate it useful; that adjusts source rankings. Slack needs the `reactions:read`/`reactions:write` scopes and `reaction_added`/`reaction_removed` events; Discord needs Add Reactions. `SEED_VOTE_REACTIONS=false` stops the bot pre-adding the number reactions.
 
 Every summary must quote its own article verbatim as evidence, or it is replaced by a quoted excerpt. If the free daily quota runs out, stories post as quoted excerpts rather than being held back.
 
@@ -59,9 +57,7 @@ digest:
     exclude: ["sponsored"]
 ```
 
-For the shared News digest, personal interests, products, and geography rank candidates across topics. Broad topic keywords help nominate stories for review. A sufficiently strong personal match can qualify directly. Gemini reviews a bounded set of other candidates, including a recent story per topic with no keyword match when available, so a missed phrase can still surface.
-
-For independent digests, a headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its own sources (routed stories still have to be picked by routing).
+A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own; lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its own sources (routed stories still have to be picked by routing).
 
 Reply to a digest post (in its Slack thread, or as a Discord reply) to ask a question about its stories; Gemini answers from those articles only.
 
@@ -109,14 +105,14 @@ A topic with a `description` is **routed**: it also gets matching stories from e
 
 A story is routed to at most `max_topics_per_story` (1) extra topics, and once posted in a channel it isn't posted there again. Topics without a description (Ham Radio, Solar, Government Advisories, SEQ Weather) only see their own sources. Whole-page sources and warnings set `share: false`.
 
-Keyword and embedding routing start in `shadow` mode, so their suggestions are recorded for comparison. AI routing is active and can link qualifying stories to additional topics. The three modes are configurable under `digest.routing`:
+All three stages start in `shadow` mode (`digest.routing.keywords`, `embeddings` and `ai`): they decide and record, but only log, side by side:
 
 ```text
 Routing (shadow) 'Home router flaw lets attackers in': AI → Vulnerability Alerts; embeddings → none (best 0.74); unsure: Vulnerability Alerts
 Routing embeddings: 180 stories; 9/12 topics have enough examples (...); best lead p50 -0.04, p90 +0.02, max +0.09
 ```
 
-Watch those for a few days (`docker compose logs | grep Routing`), adjust the margins to the lead spread you see, then set `embeddings: on` if its choices look useful (in `config/config.local.yaml`). `off` disables a stage; `routing: false` turns routing off.
+Watch those for a few days (`docker compose logs | grep Routing`), adjust the margins to the lead spread you see, then set `embeddings: on` and `ai: on` (in `config/config.local.yaml`). `off` disables a stage; `routing: false` turns routing off.
 
 ### Urgent stories
 
