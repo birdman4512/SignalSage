@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -70,6 +70,9 @@ MIGRATIONS: dict[int, str] = {
     # deliveries.headline: shown only as a headline link (the column is added
     # below), so the story can still get a full summary in a later run.
     6: "",
+    # sources.failing_since: when a source's current run of failures began
+    # (added below), so a source that keeps failing is retried less often.
+    7: "",
 }
 
 
@@ -101,6 +104,14 @@ def migrate(db: sqlite3.Connection) -> None:
             columns = {r[1] for r in db.execute("PRAGMA table_info(deliveries)")}
             if "headline" not in columns:
                 db.execute("ALTER TABLE deliveries ADD COLUMN headline INTEGER NOT NULL DEFAULT 0")
+        if version == 7:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sources)")}
+            if "failing_since" not in columns:
+                db.execute("ALTER TABLE sources ADD COLUMN failing_since REAL")
+                db.execute(
+                    "UPDATE sources SET failing_since=COALESCE(last_success, last_attempt) "
+                    "WHERE status='error'"
+                )
         if row is None and version == 1:
             db.execute("INSERT INTO schema_version(version) VALUES(?)", (version,))
         else:

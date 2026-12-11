@@ -64,6 +64,25 @@ class ArticleStore:
                 return {"etag": None, "last_modified": None}
             return {"etag": row["etag"], "last_modified": row["last_modified"]}
 
+    def source_backoff(self, topic: str, url: str, retry_hours: float) -> float:
+        """Hours a persistently failing source has been down, if it should be
+        skipped now; 0 to fetch it. After *retry_hours* of continuous failure it
+        is tried once per *retry_hours*; one success resets it."""
+        if retry_hours <= 0:
+            return 0.0
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT failing_since, last_attempt FROM sources WHERE topic=? AND url=?",
+                (topic, url),
+            ).fetchone()
+        if not row or row["failing_since"] is None:
+            return 0.0
+        now, window = time.time(), retry_hours * 3600
+        down = now - row["failing_since"]
+        if down >= window and now - (row["last_attempt"] or 0) < window:
+            return down / 3600
+        return 0.0
+
     def ingest(
         self,
         topic: str,
@@ -84,19 +103,22 @@ class ArticleStore:
                     """INSERT INTO sources(topic,url,last_attempt,last_success,status,error,etag,last_modified)
                     VALUES(?,?,?,?,?,?,?,?)
                     ON CONFLICT(topic,url) DO UPDATE SET last_attempt=excluded.last_attempt,
-                    last_success=excluded.last_success,status='ok',error=NULL,
+                    last_success=excluded.last_success,status='ok',error=NULL,failing_since=NULL,
                     etag=COALESCE(excluded.etag,sources.etag),
                     last_modified=COALESCE(excluded.last_modified,sources.last_modified)""",
                     (topic, source["url"], now, now, "ok", None, etag, last_modified),
                 )
                 return 0
             db.execute(
-                """INSERT INTO sources(topic,url,last_attempt,status,error,etag,last_modified)
-                VALUES(?,?,?,?,?,?,?)
+                """INSERT INTO sources(topic,url,last_attempt,status,error,etag,last_modified,
+                    failing_since)
+                VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(topic,url) DO UPDATE SET last_attempt=excluded.last_attempt,
                 status=excluded.status,error=excluded.error,
                 etag=COALESCE(excluded.etag,sources.etag),
-                last_modified=COALESCE(excluded.last_modified,sources.last_modified)""",
+                last_modified=COALESCE(excluded.last_modified,sources.last_modified),
+                failing_since=CASE WHEN excluded.failing_since IS NULL THEN NULL
+                    ELSE COALESCE(sources.failing_since, excluded.failing_since) END""",
                 (
                     topic,
                     source["url"],
@@ -105,6 +127,7 @@ class ArticleStore:
                     error,
                     etag,
                     last_modified,
+                    now if error else None,
                 ),
             )
             if error:

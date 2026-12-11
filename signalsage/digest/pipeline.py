@@ -68,6 +68,7 @@ class DigestPipeline:
         self._delivery_lock = asyncio.Lock()
         self._fetch_limit = asyncio.Semaphore(4)
         self._source_cache: dict = {}
+        self._backoff_logged: set[str] = set()  # sources whose backoff was logged
         self._generation_retry: dict[str, float] = {}
         # Every configured source by URL, for per-source settings of routed stories.
         self.source_config: dict[str, dict] = {}
@@ -107,6 +108,7 @@ class DigestPipeline:
         reddit.configure(self.settings.get("reddit"))
 
     async def collect(self, topic: dict) -> int:
+        retry_hours = float(self.settings.get("source_retry_hours", 6))
         async with self._collection_lock:
 
             async def fetch(source):
@@ -114,6 +116,23 @@ class DigestPipeline:
                     cached = self._source_cache.get(source["url"])
                     if cached and time.monotonic() - cached[0] < 60:
                         return source, cached[1], cached[2], cached[3]
+                    if hasattr(self.store, "source_backoff"):
+                        down = await self.store.acall(
+                            "source_backoff", topic["name"], source["url"], retry_hours
+                        )
+                        if down:
+                            # Down for hours (e.g. a feed that blocks cloud IPs):
+                            # don't spend a request, or Reddit's minute of spacing,
+                            # on it every collection. Its checkpoint is untouched.
+                            if source["url"] not in self._backoff_logged:
+                                self._backoff_logged.add(source["url"])
+                                logger.info(
+                                    "Source %s has failed for %.0f h; retrying every %g h",
+                                    source.get("name"),
+                                    down,
+                                    retry_hours,
+                                )
+                            return source, None, None, {}
                     validators = (
                         await self.store.acall("source_validators", topic["name"], source["url"])
                         if hasattr(self.store, "source_validators")
@@ -131,6 +150,8 @@ class DigestPipeline:
             results = await asyncio.gather(*(fetch(s) for s in topic.get("sources", [])))
             added = 0
             for source, items, error, validators in results:
+                if items is None:
+                    continue  # backed off: not attempted this time
                 cutoff = None
                 # A lookback is only a first-install bootstrap bound. Thereafter examine
                 # every available feed entry, including delayed/out-of-order publications.
@@ -152,6 +173,8 @@ class DigestPipeline:
                 )
                 if error:
                     logger.warning("Source %s failed: %s", source.get("name"), error)
+                else:
+                    self._backoff_logged.discard(source["url"])
             return added
 
     async def collect_if_idle(self, topic: dict) -> int:

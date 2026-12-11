@@ -86,6 +86,7 @@ digest:
   timezone: "Australia/Brisbane"
   data_dir: "data"
   collection_minutes: 15           # collection continues through quiet hours
+  source_retry_hours: 6            # a source failing this long is retried once per this; 0 = every time
   bootstrap_days: 7                # initial install only; checkpoints survive restarts
   max_article_age_days: 8          # never post stories collected/published longer ago than this
   repost_window_hours: 24          # a revised page (same URL) re-posts only after this long (0 = every revision)

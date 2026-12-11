@@ -200,6 +200,72 @@ async def test_collection_failure_does_not_advance_checkpoint(tmp_path, monkeypa
     assert pipeline.store.status()["source_errors"] == 1
 
 
+def _age_failure(store, hours_down, hours_since_attempt):
+    now = time.time()
+    with store.connect() as db:
+        db.execute(
+            "UPDATE sources SET failing_since=?, last_attempt=? WHERE topic=? AND url=?",
+            (
+                now - hours_down * 3600,
+                now - hours_since_attempt * 3600,
+                TOPIC["name"],
+                SOURCE["url"],
+            ),
+        )
+
+
+async def test_long_failing_source_is_retried_once_per_window(tmp_path, monkeypatch):
+    pipeline, _ = make_pipeline(tmp_path)
+    store = pipeline.store
+    fetch = AsyncMock(return_value=([], "Source download failed"))
+    monkeypatch.setattr("signalsage.digest.pipeline.collect_source", fetch)
+
+    await pipeline.collect(TOPIC)
+    assert fetch.await_count == 1
+    _age_failure(store, hours_down=2, hours_since_attempt=0.5)  # failing, but not for long
+    pipeline._source_cache.clear()
+    await pipeline.collect(TOPIC)
+    assert fetch.await_count == 2
+
+    _age_failure(store, hours_down=30, hours_since_attempt=0.5)  # down for a day, tried recently
+    pipeline._source_cache.clear()
+    await pipeline.collect(TOPIC)
+    assert fetch.await_count == 2  # skipped
+    assert store.source_backoff(TOPIC["name"], SOURCE["url"], 6) == pytest.approx(30, abs=0.1)
+
+    _age_failure(store, hours_down=30, hours_since_attempt=7)  # its retry is due
+    pipeline._source_cache.clear()
+    await pipeline.collect(TOPIC)
+    assert fetch.await_count == 3
+
+
+async def test_one_success_ends_a_source_backoff(tmp_path, monkeypatch):
+    pipeline, _ = make_pipeline(tmp_path)
+    store = pipeline.store
+    monkeypatch.setattr(
+        "signalsage.digest.pipeline.collect_source", AsyncMock(return_value=([], "HTTP error"))
+    )
+    await pipeline.collect(TOPIC)
+    with store.connect() as db:
+        first = db.execute("SELECT failing_since FROM sources").fetchone()[0]
+    assert first is not None
+    pipeline._source_cache.clear()
+    await pipeline.collect(TOPIC)  # a second failure keeps the original start
+    with store.connect() as db:
+        assert db.execute("SELECT failing_since FROM sources").fetchone()[0] == first
+
+    _age_failure(store, hours_down=30, hours_since_attempt=7)
+    monkeypatch.setattr(
+        "signalsage.digest.pipeline.collect_source", AsyncMock(return_value=([ARTICLE], None))
+    )
+    pipeline._source_cache.clear()
+    await pipeline.collect(TOPIC)
+    with store.connect() as db:
+        assert db.execute("SELECT failing_since FROM sources").fetchone()[0] is None
+    assert store.source_backoff(TOPIC["name"], SOURCE["url"], 6) == 0
+    assert store.source_backoff(TOPIC["name"], SOURCE["url"], 0) == 0  # 0 turns it off
+
+
 async def test_successful_empty_feed_is_not_a_source_error(tmp_path, monkeypatch):
     pipeline, _ = make_pipeline(tmp_path)
     monkeypatch.setattr(

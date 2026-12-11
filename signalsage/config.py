@@ -78,7 +78,12 @@ def validate_config(config: dict) -> dict:
         ):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}")
-        for key in ("max_per_source", "repost_window_hours", "age_penalty_per_day"):
+        for key in (
+            "max_per_source",
+            "repost_window_hours",
+            "age_penalty_per_day",
+            "source_retry_hours",
+        ):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}", allow_zero=True)
         if "gemini_fallback_models" in digest:
