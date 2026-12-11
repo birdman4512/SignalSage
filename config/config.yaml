@@ -107,10 +107,6 @@ digest:
   fetch_article_text: true
   enrich_cves: true                # reuse existing IOC providers for article CVEs
   top_stories_count: 5
-  news_shortlist:
-    channel: "#news"              # scheduled topics for this channel share one digest
-    schedule: "0 9,15 * * *"     # active hours and quiet days still apply
-    top_stories_count: 5
   max_per_source: 2                # soft diversity cap per source per digest run (0 = unlimited)
   post_mode: combined              # combined = all stories in one post; individual = one post per story
   headline_count: 5                # extra headline-only links per post (no LLM cost); topics can override
@@ -165,7 +161,7 @@ digest:
   routing:
     keywords: shadow
     embeddings: shadow
-    ai: "on"
+    ai: shadow
     interval_minutes: 60
     max_topics_per_story: 1        # extra topics a story can be routed to
     margin_route: 0.03

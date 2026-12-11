@@ -125,21 +125,11 @@ class DigestScheduler:
             settings=pipeline_settings,
         )
         self._topics = []
-        self._news_topics: list[dict] = []
-        self._news = self.pipeline.settings.get("news_shortlist") or {}
         for topic in watchlist.get("topics", []):
             name = topic.get("name", "Unnamed")
             self._watch_keywords.seed_defaults(
                 name, topic.get("keywords") or [], topic.get("exclude_keywords") or []
             )
-            if (
-                self._news.get("channel")
-                and topic.get("digest_channel") == self._news["channel"]
-                and not topic.get("watch_mode")
-            ):
-                self._news_topics.append(topic)
-                self._topics.append(topic)
-                continue
             try:
                 if topic.get("watch_mode"):
                     trigger = IntervalTrigger(
@@ -163,12 +153,6 @@ class DigestScheduler:
                     self.pipeline.always_deliver.add(name)
             except ValueError as exc:
                 logger.error("Skipping topic '%s': %s", name, exc)
-        if self._news_topics:
-            self._scheduler.add_job(
-                self._publish_news,
-                _parse_cron(self._news["schedule"], timezone),
-                id="news_shortlist",
-            )
         # Every source by URL (topic files and the central list), and the central
         # sources that belong to no topic: collected on their own, for routing only.
         for topic in self._topics:
@@ -224,7 +208,7 @@ class DigestScheduler:
         await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
         await self._urgent_pass()
 
-    async def _urgent_pass(self):
+    async def _urgent_pass(self, only: dict | None = None):
         """Post any topic's urgent stories to ``digest.urgent.channel`` straight away.
 
         A story qualifies when it passes its topic's normal relevance selection
@@ -235,6 +219,8 @@ class DigestScheduler:
         (e.g. leak listings naming a hospital); a topic opts out with ``urgent: false``. At most ``max_per_day`` stories
         in any 24 hours; beyond that they wait for their normal digest. Quiet
         hours skip the pass, so overnight stories are checked in the morning.
+        Qualifying stories from all topics are ranked together before the cap is
+        spent. *only* limits the pass to one topic (a watch topic's own poll).
         """
         cfg = self.pipeline.settings.get("urgent") or {}
         channel = cfg.get("channel")
@@ -242,7 +228,7 @@ class DigestScheduler:
             return
         base = list(cfg.get("alert_keywords") or [])
         topics: list[tuple[dict, list[str] | None]] = []
-        for topic in self._topics:
+        for topic in [only] if only is not None else self._topics:
             if topic.get("urgent") is False:
                 continue
             own = list(topic.get("urgent_keywords") or [])
@@ -255,21 +241,9 @@ class DigestScheduler:
                 continue
             topics.append((topic, terms))
         if topics:
-            await self.pipeline.publish_shortlist(
-                topics,
-                channel,
-                int(cfg.get("max_per_day", 10)),
-                self._in_active_hours,
-                urgent=True,
+            await self.pipeline.publish_urgent(
+                topics, channel, int(cfg.get("max_per_day", 10)), self._in_active_hours
             )
-
-    async def _publish_news(self, scheduled=True):
-        await self.pipeline.publish_shortlist(
-            [(topic, None) for topic in self._news_topics],
-            self._news["channel"],
-            self._top_override or int(self._news.get("top_stories_count", 5)),
-            self._in_active_hours if scheduled else lambda: True,
-        )
 
     async def _retry_delivery(self):
         if self._in_active_hours() or self.pipeline.always_deliver:
@@ -317,7 +291,9 @@ class DigestScheduler:
         added = await self.pipeline.collect_if_idle(topic)
         if topic.get("urgent_keywords") and topic.get("urgent") is not False:
             try:
-                await self._urgent_pass()
+                # Its urgent listings go to the urgent channel first; only this
+                # topic, so a 10-minute poll doesn't re-rank every topic.
+                await self._urgent_pass(only=topic)
             except Exception:
                 logger.exception("Urgent publish failed; checking the watch destination")
         await self.pipeline.publish(
@@ -356,9 +332,8 @@ class DigestScheduler:
             for job in self._scheduler.get_jobs()
             if job.id.startswith(("digest_", "watch_"))
         }
-        news_next = getattr(self._scheduler.get_job("news_shortlist"), "next_run_time", None)
         return [
-            (topic["name"], topic.get("tags", []), scheduled.get(topic["name"], news_next))
+            (topic["name"], topic.get("tags", []), scheduled.get(topic["name"]))
             for topic in self._topics
         ]
 
@@ -394,8 +369,6 @@ class DigestScheduler:
             if job.id.startswith("digest_"):
                 logger.info("Triggering on-demand digest for topic '%s'", job.args[0]["name"])
                 await self._run_topic(job.args[0], override_channel=override_channel)
-            elif job.id == "news_shortlist":
-                await self._publish_news(scheduled=False)
             elif job.id.startswith("watch_"):
                 logger.info("Triggering on-demand poll for watch topic '%s'", job.args[0]["name"])
                 await self._run_watch_topic(job.args[0], override_channel=override_channel)

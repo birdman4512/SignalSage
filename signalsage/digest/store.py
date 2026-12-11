@@ -428,7 +428,7 @@ class ArticleStore:
                 )
                 db.execute(
                     "UPDATE topic_articles SET state='pending' WHERE topic=? AND article=?",
-                    (item.get("delivery_topic", topic), item["id"]),
+                    (topic, item["id"]),
                 )
             for item in headlines or []:
                 db.execute(
