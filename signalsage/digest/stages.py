@@ -62,6 +62,7 @@ class Run:
     destinations: list
     reservations: dict
     urgent_seen: list
+    defer_terms: list[str]
     include: list
     exclude: list
     profile: dict
@@ -236,6 +237,14 @@ async def score(run: Run) -> None:
     run.candidates = keep
 
 
+def _alert_text(article: dict) -> str:
+    """What alert terms are matched against: headline, summary, and a listing's domain."""
+    facts = article.get("facts") or {}
+    return " ".join(
+        str(v) for v in (article["title"], article.get("summary"), facts.get("domain")) if v
+    )
+
+
 def alert_min_affected(topic: dict, urgent_route: bool) -> int:
     """The topic's ``alert_min_affected``: a story stating at least this many
     affected people or records alerts as if it named an alert term.
@@ -259,16 +268,26 @@ async def alert(run: Run) -> None:
     """
     if not run.urgent:
         return
+    if run.defer_terms:
+        # A watch topic's urgent stories, left to the urgent route while it's new
+        # enough to take them; older ones post here.
+        keep = []
+        for article in run.candidates:
+            when = article.get("published_ts") or article.get("collected") or run.started
+            if when >= run.started - URGENT_MAX_AGE_SECONDS and any(
+                contains(_alert_text(article), term) for term in run.defer_terms
+            ):
+                run.metrics["deferred"] = run.metrics.get("deferred", 0) + 1
+                continue
+            keep.append(article)
+        run.candidates = keep
     terms = run.alert_terms if run.alert_terms is not None else run.topic.get("alert_keywords")
     minimum = alert_min_affected(run.topic, run.urgent_route)
     if not terms and not minimum and run.topic.get("filter") and not run.urgent_route:
         return
     keep = []
     for article in run.candidates:
-        facts = article.get("facts") or {}
-        text = " ".join(
-            str(v) for v in (article["title"], article.get("summary"), facts.get("domain")) if v
-        )
+        text = _alert_text(article)
         named = any(contains(text, term) for term in terms or [])
         if not named and not (minimum and affected_count(text) >= minimum):
             continue

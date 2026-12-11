@@ -20,9 +20,11 @@ filter:                           # a tracker's stated country is trusted; else 
 summarize: facts                  # card from the listing's facts; no model call
 enrich: [hibp_domain]             # breaches HIBP holds for the victim's domain, when known
 repost_window_hours: 336          # one post per victim per 14 days, whichever trackers list it
-# Victims naming one of these (in the name or domain) also go to
-# digest.urgent.channel, #general, as well as here. Quiet hours apply. Whole-word
-# matches, plural and -ing forms included: "gov" matches health.gov.au.
+# Victims naming one of these (in the name or domain) go to digest.urgent.channel,
+# #general, instead of here; they post here only if the urgent route can't take
+# them (its daily cap is used up, or the listing is over a day old). Quiet hours
+# apply. Whole-word matches, plural and -ing forms included: "gov" matches
+# health.gov.au.
 urgent_keywords:
   # Banking and finance
   - "Bank"
