@@ -297,31 +297,59 @@ async def test_share_when_offers_only_matching_listings_to_routing(tmp_path):
     ]
 
 
-async def test_watch_topic_urgent_keywords_join_the_urgent_route(tmp_path):
+def _urgent_scheduler(pipeline, store, topics):
+    scheduler = DigestScheduler.__new__(DigestScheduler)
+    scheduler.pipeline, scheduler.store, scheduler._topics = pipeline, store, topics
+    scheduler._in_active_hours = lambda: True
+    return scheduler
+
+
+def _posted(sent, channel):
+    return sorted(s["items"][0]["headline"] for c, s, _ in sent if c == channel)
+
+
+async def test_urgent_leak_listings_go_to_the_urgent_channel_instead(tmp_path):
     pipeline, store, sent = make(tmp_path, {"urgent": {"channel": "#general", "max_per_day": 10}})
     ingest_trackers(
         store,
         rl=[("akira", "Harbour Hospital", "AU", NOW), ("akira", "Acme Logistics", "AU", NOW)],
     )
     topic = {**LEAKS, "urgent_keywords": ["hospital"]}
-    scheduler = DigestScheduler.__new__(DigestScheduler)
-    scheduler.pipeline, scheduler.store, scheduler._topics = pipeline, store, [topic]
-    scheduler._in_active_hours = lambda: True
-    await scheduler._urgent_pass()
-    assert [(c, s["items"][0]["headline"]) for c, s, _ in sent] == [
-        ("#general", "Harbour Hospital listed by akira")
-    ]
-    # The topic's own alerts still post both to its channel.
+    # The topic's own alerts run first and leave the urgent listing to the route...
     await pipeline.publish(topic, 10, urgent=True)
-    assert sorted(s["items"][0]["headline"] for c, s, _ in sent if c == "#breaches") == [
-        "Acme Logistics listed by akira",
-        "Harbour Hospital listed by akira",
-    ]
+    assert _posted(sent, "#breaches") == ["Acme Logistics listed by akira"]
+    await _urgent_scheduler(pipeline, store, [topic])._urgent_pass()
+    assert _posted(sent, "#general") == ["Harbour Hospital listed by akira"]
+    # ...and never repeat it afterwards.
+    await pipeline.publish(topic, 10, urgent=True)
+    assert _posted(sent, "#breaches") == ["Acme Logistics listed by akira"]
     # Without urgent_keywords a watch topic stays out of the urgent route.
     sent.clear()
-    scheduler._topics = [LEAKS]
-    await scheduler._urgent_pass()
+    await _urgent_scheduler(pipeline, store, [LEAKS])._urgent_pass()
     assert sent == []
+
+
+async def test_urgent_leak_listing_posts_in_its_channel_when_the_route_cannot(tmp_path):
+    # Urgent cap used up: the listing posts in the topic's own channel...
+    pipeline, store, sent = make(tmp_path, {"urgent": {"channel": "#general", "max_per_day": 0}})
+    ingest_trackers(store, rl=[("akira", "Harbour Hospital", "AU", NOW)])
+    topic = {**LEAKS, "urgent_keywords": ["hospital"]}
+    await pipeline.publish(topic, 10, urgent=True)
+    assert _posted(sent, "#breaches") == ["Harbour Hospital listed by akira"]
+    # ...and the urgent route doesn't repeat it once the cap allows.
+    pipeline.settings["urgent"]["max_per_day"] = 10
+    await _urgent_scheduler(pipeline, store, [topic])._urgent_pass()
+    assert _posted(sent, "#general") == []
+
+
+async def test_urgent_leak_listing_posts_in_its_channel_outside_route_hours(tmp_path):
+    # An ignore_active_hours topic polling in quiet hours, when the route is shut.
+    pipeline, store, sent = make(tmp_path, {"urgent": {"channel": "#general", "max_per_day": 10}})
+    ingest_trackers(store, rl=[("akira", "Harbour Hospital", "AU", NOW)])
+    topic = {**LEAKS, "urgent_keywords": ["hospital"], "ignore_active_hours": True}
+    await pipeline.publish(topic, 10, urgent=True, delivery_allowed=lambda: False)
+    await pipeline.flush(allowed=lambda: True)
+    assert _posted(sent, "#breaches") == ["Harbour Hospital listed by akira"]
 
 
 async def test_leak_urgent_keywords_also_match_the_victim_domain(tmp_path):
@@ -334,10 +362,7 @@ async def test_leak_urgent_keywords_also_match_the_victim_domain(tmp_path):
         ],
     )
     topic = {**LEAKS, "urgent_keywords": ["Gov"]}
-    scheduler = DigestScheduler.__new__(DigestScheduler)
-    scheduler.pipeline, scheduler.store, scheduler._topics = pipeline, store, [topic]
-    scheduler._in_active_hours = lambda: True
-    await scheduler._urgent_pass()
+    await _urgent_scheduler(pipeline, store, [topic])._urgent_pass()
     assert [(c, s["items"][0]["headline"]) for c, s, _ in sent] == [
         ("#general", "Acme Services Pty Ltd listed by akira")
     ]

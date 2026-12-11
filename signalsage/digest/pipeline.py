@@ -356,7 +356,14 @@ class DigestPipeline:
         """
         async with self._publish_lock:
             run = await self._start_run(
-                topic, top_n, override_channel, progress, urgent, alert_terms, channel
+                topic,
+                top_n,
+                override_channel,
+                progress,
+                urgent,
+                alert_terms,
+                channel,
+                route_open=delivery_allowed() if delivery_allowed else True,
             )
             if run is None:
                 return
@@ -373,7 +380,15 @@ class DigestPipeline:
         await self.flush(allowed=delivery_allowed)
 
     async def _start_run(
-        self, topic, top_n, override_channel, progress, urgent, alert_terms, channel
+        self,
+        topic,
+        top_n,
+        override_channel,
+        progress,
+        urgent,
+        alert_terms,
+        channel,
+        route_open=True,
     ) -> Run | None:
         """Everything a run's stages share: destinations, reservations, profile, candidates."""
         urgent_route = channel is not None
@@ -388,16 +403,35 @@ class DigestPipeline:
         repost_hours = float(
             topic.get("repost_window_hours", self.settings.get("repost_window_hours", 24))
         )
-        # A story already sent to the urgent channel isn't repeated by digests.
+        # A story already sent to the urgent channel isn't repeated by digests,
+        # nor by a watch topic's own alerts.
         urgent_seen = []
-        if not urgent:
-            route_channel = (self.settings.get("urgent") or {}).get("channel")
-            if route_channel:
-                for dest, _, _ in self.destinations({"digest_channel": route_channel}):
-                    if dest not in {d for d, _, _ in destinations}:
-                        urgent_seen.append(
-                            await self.store.acall("reservations", dest, repost_hours)
-                        )
+        defer_terms: list[str] = []
+        route = self.settings.get("urgent") or {}
+        own = {d for d, _, _ in destinations}
+        watch_alerts = urgent and not urgent_route and bool(topic.get("watch_mode"))
+        if route.get("channel") and (not urgent or watch_alerts):
+            route_dests = [
+                d
+                for d, _, _ in self.destinations({"digest_channel": route["channel"]})
+                if d not in own
+            ]
+            for dest in route_dests:
+                urgent_seen.append(await self.store.acall("reservations", dest, repost_hours))
+            # A watch topic's urgent stories go to the urgent channel instead of its
+            # own: hold them back while the route can take them (open, under its
+            # daily cap). Otherwise they post here as usual.
+            terms = list(topic.get("urgent_keywords") or [])
+            if watch_alerts and terms and topic.get("urgent") is not False and route_dests:
+                since = time.time() - 86400
+                sent = max([await self.store.acall("urgent_count", d, since) for d in route_dests])
+                if route_open and sent < int(route.get("max_per_day", 10)):
+                    defer_terms = terms
+        if urgent_route and topic.get("watch_mode"):
+            # ...and the urgent route doesn't repeat what its own channel already has.
+            for dest, _, _ in self.destinations(topic):
+                if dest not in own:
+                    urgent_seen.append(await self.store.acall("reservations", dest, repost_hours))
         include, exclude = self.keywords.get(topic["name"])
         sources_by_url = {
             **self.source_config,
@@ -445,6 +479,7 @@ class DigestPipeline:
             reservations=reservations,
             headline_reservations=headline_reservations,
             urgent_seen=urgent_seen,
+            defer_terms=defer_terms,
             include=include,
             exclude=exclude,
             profile=profile,
