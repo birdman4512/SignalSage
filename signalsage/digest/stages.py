@@ -70,7 +70,6 @@ class Run:
     destinations: list
     reservations: dict
     urgent_seen: list
-    defer_terms: list[str]
     include: list
     exclude: list
     profile: dict
@@ -83,6 +82,8 @@ class Run:
     recent_vecs: dict = field(default_factory=dict)
     liked_vecs: list = field(default_factory=list)
     disliked_vecs: list = field(default_factory=list)
+    personalized: bool = False
+    defer_preparation: bool = False
     clustered: list[dict] = field(default_factory=list)
     selected: list[dict] = field(default_factory=list)
     tried: set[str] = field(default_factory=set)
@@ -223,6 +224,8 @@ async def filter_facts(run: Run) -> None:
 async def score(run: Run) -> None:
     keep = []
     for article in run.candidates:
+        if run.pipeline.summarizer is None and summary_mode(run.topic, article) != "facts":
+            continue
         art_vec = run.cand_vecs.get(article["id"])
         sem_bonus, sem_reason = semantic_feedback_bonus(art_vec, run.liked_vecs, run.disliked_vecs)
         value, reasons, veto = score_article(
@@ -243,7 +246,17 @@ async def score(run: Run) -> None:
             # An earlier run's model said relevant, but it missed the cut then.
             value = run.threshold
             reasons.append("Judged relevant in an earlier run")
-        if veto or value <= 0:
+        if run.personalized:
+            interest_score = 0.0
+            if any(run.profile.get(key) for key in ("topics", "products", "geography")):
+                interest_score, _, _ = score_article(article, run.profile, [], [])
+            article["interest_score"] = interest_score
+            # Only independent interest evidence or a previous relevance verdict
+            # can bypass review. A topic keyword alone nominates the story.
+            article["needs_judge"] = interest_score < run.threshold and not article.get(
+                "judged_relevant"
+            )
+        if veto or (value <= 0 and not run.personalized):
             await run.reject(article, value, reasons)
             continue
         article.update(relevance_score=value, reasons=reasons)
@@ -282,19 +295,6 @@ async def alert(run: Run) -> None:
     """
     if not run.urgent:
         return
-    if run.defer_terms:
-        # A watch topic's urgent stories, left to the urgent route while it's new
-        # enough to take them; older ones post here.
-        keep = []
-        for article in run.candidates:
-            when = article.get("published_ts") or article.get("collected") or run.started
-            if when >= run.started - URGENT_MAX_AGE_SECONDS and any(
-                contains(_alert_text(article), term) for term in run.defer_terms
-            ):
-                run.metrics["deferred"] = run.metrics.get("deferred", 0) + 1
-                continue
-            keep.append(article)
-        run.candidates = keep
     terms = run.alert_terms if run.alert_terms is not None else run.topic.get("alert_keywords")
     minimum = alert_min_affected(run.topic, run.urgent_route)
     max_age = urgent_max_age_seconds(run.pipeline.settings)
@@ -320,7 +320,7 @@ async def cluster(run: Run) -> None:
     run.clustered = await asyncio.to_thread(_cluster, run)
 
 
-def _rank_key(run: Run, now: float):
+def rank_key(run: Run, now: float):
     """Score, less ``age_penalty_per_day`` for each day since the story appeared.
 
     Stories that missed one run's cut stay candidates for later runs; the
@@ -334,7 +334,10 @@ def _rank_key(run: Run, now: float):
     def key(article: dict) -> tuple[float, float]:
         seen = article.get("published_ts") or article.get("collected") or now
         days = max(0.0, now - float(seen)) / 86400
-        return (article["relevance_score"] - per_day * days, article.get("published_ts") or 0)
+        seen_score = article.get("interest_score", article["relevance_score"])
+        if run.personalized:
+            seen_score += min(0.75, max(0.0, article["relevance_score"]) / 10)
+        return (seen_score - per_day * days, float(seen))
 
     return key
 
@@ -357,7 +360,7 @@ def earlier_label(run: Run, article: dict, now: float) -> str:
 
 
 def _cluster(run: Run) -> list[dict]:
-    rank = _rank_key(run, time.time())
+    rank = rank_key(run, time.time())
     ranked = sorted(run.candidates, key=rank, reverse=True)
     clustered: list[dict] = []
     for article in ranked:
@@ -401,8 +404,29 @@ async def select(run: Run) -> None:
     window: list[dict] = []
     deferred_source: list[dict] = []
     source_counts: dict[str, int] = {}
+    # Reserve one review slot for a recent story without a literal match.
+    discovery = (
+        next(
+            (
+                a
+                for a in sorted(
+                    run.clustered,
+                    key=lambda a: a.get("published_ts") or a.get("collected") or 0,
+                    reverse=True,
+                )
+                if a["relevance_score"] <= 0
+                and time.monotonic() >= p._generation_retry.get(a["id"], 0)
+            ),
+            None,
+        )
+        if run.personalized
+        else None
+    )
+    window_limit = run.top_n * 2 - int(discovery is not None)
     for article in run.clustered:
-        if len(window) >= run.top_n * 2:
+        if article is discovery:
+            continue
+        if len(window) >= window_limit:
             break
         if time.monotonic() < p._generation_retry.get(article["id"], 0):
             continue
@@ -414,13 +438,22 @@ async def select(run: Run) -> None:
         if src_key:
             source_counts[src_key] = source_counts.get(src_key, 0) + 1
     for article in deferred_source:
-        if len(window) >= run.top_n * 2:
+        if len(window) >= window_limit:
             break
         window.append(article)
-    borderline = [a for a in window if a["relevance_score"] < run.threshold]
+    if discovery is not None:
+        window.append(discovery)
+    borderline = [a for a in window if a.get("needs_judge", a["relevance_score"] < run.threshold)]
+    judge_ids = {a["id"] for a in borderline}
     verdicts: dict = {}
-    if borderline:
+    if borderline and p.summarizer is not None:
         judge_profile = {**run.profile, "keywords": run.include, "topic_name": run.topic["name"]}
+        if run.personalized:
+            judge_profile["selection_goal"] = (
+                "Select stories with a concrete new development the reader would want to notice. "
+                "Topic keywords are hints. If personal interests are supplied, look for specific "
+                "impact or a substantive connection to them. Reject incidental mentions."
+            )
         if run.topic.get("description"):
             judge_profile["topic_description"] = str(run.topic["description"]).strip()
         if hasattr(run.store, "recent_feedback_headlines"):
@@ -430,13 +463,14 @@ async def select(run: Run) -> None:
             if disliked_ex:
                 judge_profile["disliked_examples"] = disliked_ex
         verdicts = await p._judge_all(borderline, judge_profile)
-    enrichers = run.topic.get("enrich")
     for article in window:
         if len(run.selected) >= run.top_n:
             break
         run.tried.add(article["id"])
         try:
-            if article["relevance_score"] < run.threshold:
+            if article["id"] in judge_ids:
+                if p.summarizer is None:
+                    continue
                 verdict = verdicts.get(article["id"]) or ValueError("No relevance verdict")
                 if isinstance(verdict, Exception):
                     raise verdict
@@ -445,26 +479,18 @@ async def select(run: Run) -> None:
                     await run.reject(article, article["relevance_score"], [reason])
                     continue
                 article["reasons"].append(reason)
-            await run.store.acall(
-                "decision",
-                run.topic["name"],
-                article["id"],
-                run.profile_key,
-                "selected",
-                article["relevance_score"],
-                article["reasons"],
-            )
-            article = await p.prepare(
-                article,
-                run.sources_by_url.get(article.get("source_url", "")),
-                run.include,
-                enrichers=enrichers,
-            )
-            article["earlier"] = earlier_label(run, article, time.time())
-            run.selected.append(article)
-        except TranscriptPending as exc:
-            run.metrics["deferred"] = run.metrics.get("deferred", 0) + 1
-            logger.info("Article %s deferred: %s", article["id"][:12], exc)
+            if run.defer_preparation and article["id"] in judge_ids:
+                await run.store.acall(
+                    "decision",
+                    run.topic["name"],
+                    article["id"],
+                    run.profile_key,
+                    "relevant",
+                    article["relevance_score"],
+                    article["reasons"],
+                )
+            if run.defer_preparation or await prepare_selected(run, article):
+                run.selected.append(article)
         except Exception as exc:
             run.metrics["failed"] += 1
             p._generation_retry[article["id"]] = time.monotonic() + 300
@@ -484,6 +510,37 @@ async def select(run: Run) -> None:
             article["relevance_score"],
             [*article["reasons"], verdict[1]],
         )
+
+
+async def prepare_selected(run: Run, article: dict) -> bool:
+    p = run.pipeline
+    await run.store.acall(
+        "decision",
+        run.topic["name"],
+        article["id"],
+        run.profile_key,
+        "selected",
+        article["relevance_score"],
+        article["reasons"],
+    )
+    try:
+        prepared = await p.prepare(
+            article,
+            run.sources_by_url.get(article.get("source_url", "")),
+            run.include,
+            enrichers=run.topic.get("enrich"),
+        )
+        article.update(prepared)
+        article["earlier"] = earlier_label(run, article, time.time())
+        return True
+    except TranscriptPending as exc:
+        run.metrics["deferred"] = run.metrics.get("deferred", 0) + 1
+        logger.info("Article %s deferred: %s", article["id"][:12], exc)
+    except Exception as exc:
+        run.metrics["failed"] += 1
+        p._generation_retry[article["id"]] = time.monotonic() + 300
+        logger.warning("Article %s remains pending: %s", article["id"][:12], exc)
+    return False
 
 
 def summary_mode(topic: dict, article: dict) -> str:

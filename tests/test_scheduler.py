@@ -210,3 +210,36 @@ async def test_quiet_hours_flush_only_delivers_always_deliver_topics(tmp_path):
     pipeline.store.acall = acall
     await pipeline.flush(allowed=lambda: False)
     assert sent == ["Weather"]
+
+
+async def test_news_topics_share_a_scheduled_job_and_keep_on_demand_commands(tmp_path):
+    topics = [
+        {"name": "Technology", "tags": ["tech"], "digest_channel": "#news"},
+        {"name": "Radio", "digest_channel": "#radio"},
+        {"name": "World", "digest_channel": "#news"},
+    ]
+    scheduler = make_scheduler(
+        tmp_path,
+        topics,
+        pipeline_settings={
+            "news_shortlist": {"channel": "#news", "schedule": "0 9,15 * * *"},
+        },
+    )
+    assert {job.id for job in scheduler._scheduler.get_jobs()} == {
+        "news_shortlist",
+        "digest_radio",
+        "collect_articles",
+        "retry_delivery",
+    }
+    assert scheduler.get_topic_names() == ["Technology", "Radio", "World"]
+    scheduler.pipeline.publish_shortlist = AsyncMock()
+    await scheduler._publish_news()
+    scheduler.pipeline.publish_shortlist.assert_awaited_once_with(
+        [(topics[0], None), (topics[2], None)],
+        "#news",
+        5,
+        scheduler._in_active_hours,
+    )
+    scheduler._run_topic = AsyncMock()
+    assert await scheduler.run_topic_now("tech")
+    scheduler._run_topic.assert_awaited_once()

@@ -315,10 +315,12 @@ async def test_urgent_leak_listings_go_to_the_urgent_channel_instead(tmp_path):
         rl=[("akira", "Harbour Hospital", "AU", NOW), ("akira", "Acme Logistics", "AU", NOW)],
     )
     topic = {**LEAKS, "urgent_keywords": ["hospital"]}
-    # The topic's own alerts run first and leave the urgent listing to the route...
-    await pipeline.publish(topic, 10, urgent=True)
+    # The scheduler tries the urgent route before publishing the watch digest.
+    scheduler = _urgent_scheduler(pipeline, store, [topic])
+    scheduler._top_override, scheduler.top_stories_count = None, 5
+    pipeline.collect_if_idle = AsyncMock(return_value=0)
+    await scheduler._run_watch_topic(topic)
     assert _posted(sent, "#breaches") == ["Acme Logistics listed by akira"]
-    await _urgent_scheduler(pipeline, store, [topic])._urgent_pass()
     assert _posted(sent, "#general") == ["Harbour Hospital listed by akira"]
     # ...and never repeat it afterwards.
     await pipeline.publish(topic, 10, urgent=True)
@@ -327,6 +329,25 @@ async def test_urgent_leak_listings_go_to_the_urgent_channel_instead(tmp_path):
     sent.clear()
     await _urgent_scheduler(pipeline, store, [LEAKS])._urgent_pass()
     assert sent == []
+
+
+async def test_facts_watch_falls_back_at_configured_urgent_age_without_gemini(tmp_path):
+    pipeline, store, sent = make(tmp_path, {"urgent": {"channel": "#general", "max_age_hours": 6}})
+    pipeline.summarizer = None
+    ingest_trackers(
+        store,
+        rl=[
+            ("akira", "Older Hospital", "AU", NOW - 8 * 3600),
+            ("akira", "New Hospital", "AU", NOW),
+        ],
+    )
+    topic = {**LEAKS, "urgent_keywords": ["hospital"]}
+    scheduler = _urgent_scheduler(pipeline, store, [topic])
+    scheduler._top_override, scheduler.top_stories_count = None, 5
+    pipeline.collect_if_idle = AsyncMock(return_value=0)
+    await scheduler._run_watch_topic(topic)
+    assert _posted(sent, "#general") == ["New Hospital listed by akira"]
+    assert _posted(sent, "#breaches") == ["Older Hospital listed by akira"]
 
 
 async def test_urgent_leak_listing_posts_in_its_channel_when_the_route_cannot(tmp_path):

@@ -210,3 +210,15 @@ def test_urgent_config_validation():
         validate_config({"digest": {"urgent": {"max_per_day": 3}}})
     with pytest.raises(ConfigError, match="max_per_day"):
         validate_config({"digest": {"urgent": {"channel": "#g", "max_per_day": 0}}})
+
+
+async def test_daily_cap_goes_to_highest_ranked_topic(tmp_path):
+    pipeline, store, sent = make(tmp_path, {"urgent": {**URGENT, "max_per_day": 1}})
+    preferred = {**TOPIC, "name": "Preferred", "profile": {"products": ["Acme VPN"]}}
+    pipeline.keywords.seed_defaults(preferred["name"], ["CVE"], [])
+    store.ingest(TOPIC["name"], SOURCE, [story(1, "Generic CVE zero-day")])
+    store.ingest(preferred["name"], SOURCE, [story(2, "Acme VPN CVE zero-day")])
+
+    await _scheduler(pipeline, store, [TOPIC, preferred])._urgent_pass()
+
+    assert [digest["items"][0]["headline"] for _, digest, _ in sent] == ["Acme VPN CVE zero-day"]

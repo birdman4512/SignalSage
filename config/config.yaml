@@ -107,6 +107,10 @@ digest:
   fetch_article_text: true
   enrich_cves: true                # reuse existing IOC providers for article CVEs
   top_stories_count: 5
+  news_shortlist:
+    channel: "#news"              # scheduled topics for this channel share one digest
+    schedule: "0 9,15 * * *"     # active hours and quiet days still apply
+    top_stories_count: 5
   max_per_source: 2                # soft diversity cap per source per digest run (0 = unlimited)
   post_mode: combined              # combined = all stories in one post; individual = one post per story
   headline_count: 5                # extra headline-only links per post (no LLM cost); topics can override
@@ -121,7 +125,7 @@ digest:
     sources: {}                    # host -> bonus, e.g. {"abc.net.au": 0.5}
     exclude: ["sponsored"]
 
-  # Urgent route: after each collection, any topic's new story (last 24 h) that
+  # Urgent route: after each collection, any topic's new story (within max_age_hours) that
   # passes that topic's relevance selection AND contains an alert keyword is
   # posted to `channel` straight away, and its digest skips it. Topics add
   # their own `alert_keywords` or opt out with `urgent: false`. Beyond
@@ -161,7 +165,7 @@ digest:
   routing:
     keywords: shadow
     embeddings: shadow
-    ai: shadow
+    ai: "on"
     interval_minutes: 60
     max_topics_per_story: 1        # extra topics a story can be routed to
     margin_route: 0.03
@@ -195,8 +199,8 @@ digest:
 
   # Google Gemini — the digest and IOC-assessment model. Free key:
   # https://aistudio.google.com/apikey (create it in a project WITHOUT billing,
-  # or it is on the paid tier). Without a key the bot still enriches IOCs but
-  # posts no digests. Free quotas are per model and change often; Google may
+  # or it is on the paid tier). Without a key the bot still enriches IOCs and
+  # still posts facts-only alerts. Free quotas are per model and change often; Google may
   # use free-tier prompts to improve its products.
   gemini_api_key: "${GEMINI_API_KEY:-}"
   gemini_model: "${GEMINI_MODEL:-gemini-flash-lite-latest}"

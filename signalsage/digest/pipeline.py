@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 
 from . import reddit
 from .collection import collect_source, fetch_article_text
@@ -11,6 +12,7 @@ from .enrichers import ENRICHERS
 from .fetcher import _transcribe_audio, clean_title, parse_lookback
 from .ranking import (
     fingerprint,
+    similar_story,
 )
 from .routing import (
     CallBudget,
@@ -28,6 +30,8 @@ from .stages import (
     Run,
     TranscriptPending,
     facts_match,
+    prepare_selected,
+    rank_key,
     topic_stages,
 )
 from .store import ArticleStore
@@ -363,7 +367,6 @@ class DigestPipeline:
                 urgent,
                 alert_terms,
                 channel,
-                route_open=delivery_allowed() if delivery_allowed else True,
             )
             if run is None:
                 return
@@ -379,6 +382,96 @@ class DigestPipeline:
                 logger.info("Digest run %s: %s", topic["name"], metrics)
         await self.flush(allowed=delivery_allowed)
 
+    async def publish_shortlist(
+        self,
+        topics: list[tuple[dict, list[str] | None]],
+        channel: str,
+        limit: int,
+        delivery_allowed: Callable,
+        *,
+        urgent: bool = False,
+    ) -> None:
+        """Rank qualifying stories together before spending summary or delivery slots."""
+        async with self._publish_lock:
+            if not delivery_allowed():
+                return
+            if urgent:
+                destinations = self.destinations({"digest_channel": channel})
+                since = time.time() - 86400
+                counts = [
+                    await self.store.acall("urgent_count", destination, since)
+                    for destination, _, _ in destinations
+                ]
+                limit -= max(counts, default=0)
+            if limit <= 0:
+                return
+
+            ranked: list[tuple[tuple[float, float], dict, Run]] = []
+            now = time.time()
+            for topic, terms in topics:
+                stages = topic_stages(topic)
+                if "summarize" not in stages or "enqueue" not in stages:
+                    continue
+                run = await self._start_run(
+                    topic,
+                    limit,
+                    None,
+                    None,
+                    urgent,
+                    terms,
+                    channel if urgent else None,
+                    personalized=not urgent,
+                )
+                if run is None:
+                    continue
+                run.personalized = not urgent
+                run.defer_preparation = True
+                for name in stages[: stages.index("summarize")]:
+                    await STAGES[name](run)
+                rank = rank_key(run, now)
+                ranked.extend((rank(article), article, run) for article in run.selected)
+                run.selected = []
+
+            chosen: list[tuple[dict, Run]] = []
+            for _, article, run in sorted(ranked, key=lambda entry: entry[0], reverse=True):
+                vector = run.cand_vecs.get(article["id"])
+                if any(
+                    article["id"] == other["id"]
+                    or (article.get("identity") and article["identity"] == other.get("identity"))
+                    or similar_story(article, other, vector, other_run.cand_vecs.get(other["id"]))
+                    for other, other_run in chosen
+                ):
+                    continue
+                if await prepare_selected(run, article):
+                    run.selected.append(article)
+                    chosen.append((article, run))
+                if len(chosen) == limit:
+                    break
+
+            runs = {run.topic["name"]: run for _, run in chosen}
+            for run in runs.values():
+                await STAGES["summarize"](run)
+            if urgent:
+                # Keep the original topic and presentation for urgent cards.
+                for article, run in chosen:
+                    run.selected = [article]
+                    if delivery_allowed():
+                        await STAGES["enqueue"](run)
+            elif chosen:
+                first = chosen[0][1]
+                first.selected = [
+                    {**article, "delivery_topic": topic_run.topic["name"]}
+                    for article, topic_run in chosen
+                ]
+                first.topic = {"name": "News", "post_mode": "combined"}
+                for _, run in chosen[1:]:
+                    first.cand_vecs.update(run.cand_vecs)
+                    first.recent_vecs.update(run.recent_vecs)
+                first.metrics["seconds"] = round(time.time() - now, 3)
+                await STAGES["enqueue"](first)
+                await self.store.acall("record_run", "News", now, first.metrics)
+        await self.flush(allowed=delivery_allowed)
+
     async def _start_run(
         self,
         topic,
@@ -388,7 +481,8 @@ class DigestPipeline:
         urgent,
         alert_terms,
         channel,
-        route_open=True,
+        *,
+        personalized=False,
     ) -> Run | None:
         """Everything a run's stages share: destinations, reservations, profile, candidates."""
         urgent_route = channel is not None
@@ -406,30 +500,20 @@ class DigestPipeline:
         # A story already sent to the urgent channel isn't repeated by digests,
         # nor by a watch topic's own alerts.
         urgent_seen = []
-        defer_terms: list[str] = []
         route = self.settings.get("urgent") or {}
         own = {d for d, _, _ in destinations}
-        watch_alerts = urgent and not urgent_route and bool(topic.get("watch_mode"))
-        if route.get("channel") and (not urgent or watch_alerts):
-            route_dests = [
-                d
-                for d, _, _ in self.destinations({"digest_channel": route["channel"]})
-                if d not in own
-            ]
-            for dest in route_dests:
-                urgent_seen.append(await self.store.acall("reservations", dest, repost_hours))
-            # A watch topic's urgent stories go to the urgent channel instead of its
-            # own: hold them back while the route can take them (open, under its
-            # daily cap). Otherwise they post here as usual.
-            terms = list(topic.get("urgent_keywords") or [])
-            if watch_alerts and terms and topic.get("urgent") is not False and route_dests:
-                since = time.time() - 86400
-                sent = max([await self.store.acall("urgent_count", d, since) for d in route_dests])
-                if route_open and sent < int(route.get("max_per_day", 10)):
-                    defer_terms = terms
-        if urgent_route and topic.get("watch_mode"):
-            # ...and the urgent route doesn't repeat what its own channel already has.
-            for dest, _, _ in self.destinations(topic):
+        other_watch_destinations = {}
+        watch_alerts = urgent and bool(topic.get("watch_mode"))
+        if watch_alerts:
+            other_topic = topic if urgent_route else {"digest_channel": route.get("channel")}
+            if other_topic.get("digest_channel") or urgent_route:
+                other_watch_destinations = {
+                    notify: dest
+                    for dest, notify, _ in self.destinations(other_topic)
+                    if dest not in own
+                }
+        elif not urgent and route.get("channel"):
+            for dest, _, _ in self.destinations({"digest_channel": route["channel"]}):
                 if dest not in own:
                     urgent_seen.append(await self.store.acall("reservations", dest, repost_hours))
         include, exclude = self.keywords.get(topic["name"])
@@ -441,6 +525,8 @@ class DigestPipeline:
         key_parts: list = [profile, include, exclude]
         if topic.get("filter"):
             key_parts.append(topic["filter"])  # a new filter reconsiders rejections
+        if personalized:
+            key_parts.append("personalized shortlist v1")
         profile_key = fingerprint(key_parts)
         candidates = await self.store.acall(
             "candidates",
@@ -453,6 +539,15 @@ class DigestPipeline:
             dest: await self.store.acall("reservations", dest, repost_hours)
             for dest, _, _ in destinations
         }
+        # A successful outbox reservation suppresses the other watch route
+        # for that notifier only. Invalid or unavailable destinations can fall back.
+        for dest, notify, _ in destinations:
+            if notify in other_watch_destinations:
+                other_ids, other_recent = await self.store.acall(
+                    "reservations", other_watch_destinations[notify], repost_hours
+                )
+                ids, recent = reservations[dest]
+                reservations[dest] = (ids | other_ids, recent + other_recent)
         headline_reservations = {
             dest: await self.store.acall("reservations", dest, repost_hours, include_headlines=True)
             for dest, _, _ in destinations
@@ -479,7 +574,6 @@ class DigestPipeline:
             reservations=reservations,
             headline_reservations=headline_reservations,
             urgent_seen=urgent_seen,
-            defer_terms=defer_terms,
             include=include,
             exclude=exclude,
             profile=profile,
@@ -494,7 +588,11 @@ class DigestPipeline:
             recent_ids = list(
                 {
                     other["id"]
-                    for _, recent in [*headline_reservations.values(), *urgent_seen]
+                    for _, recent in [
+                        *reservations.values(),
+                        *headline_reservations.values(),
+                        *urgent_seen,
+                    ]
                     for other in recent
                     if other.get("id")
                 }

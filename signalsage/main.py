@@ -180,7 +180,7 @@ async def main() -> None:
             if discord_bot is not None:
                 discord_bot.scheduler = scheduler
             if not summarizer:
-                logger.info("Digest scheduler collecting feeds only — no LLM configured")
+                logger.info("Digest scheduler collecting feeds and publishing facts-only alerts")
         except Exception as exc:
             logger.error("Failed to start digest scheduler: %s", exc)
     elif not notifiers:

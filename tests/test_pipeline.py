@@ -900,18 +900,18 @@ async def test_story_judged_relevant_but_past_the_cut_posts_later_without_rejudg
 
 
 def test_ranking_lets_leftovers_fade_against_fresh_stories():
-    from signalsage.digest.stages import _rank_key
+    from signalsage.digest.stages import rank_key
 
     now = 1_000_000_000.0
-    run = SimpleNamespace(topic={}, pipeline=SimpleNamespace(settings={}))
+    run = SimpleNamespace(personalized=False, topic={}, pipeline=SimpleNamespace(settings={}))
     fresh = {"relevance_score": 4.0, "published_ts": now - 3600}
     yesterday = {"relevance_score": 4.3, "published_ts": now - 86400}
     last_week = {"relevance_score": 6.0, "published_ts": now - 6 * 86400}
-    order = sorted([last_week, yesterday, fresh], key=_rank_key(run, now), reverse=True)
+    order = sorted([last_week, yesterday, fresh], key=rank_key(run, now), reverse=True)
     assert order == [fresh, yesterday, last_week]
 
     run.topic["age_penalty_per_day"] = 0  # off: score alone, as before
-    order = sorted([last_week, yesterday, fresh], key=_rank_key(run, now), reverse=True)
+    order = sorted([last_week, yesterday, fresh], key=rank_key(run, now), reverse=True)
     assert order == [last_week, yesterday, fresh]
 
 
@@ -920,3 +920,47 @@ async def test_story_posted_days_after_it_appeared_says_how_old(tmp_path):
     ingest(pipeline, {**ARTICLE, "published_ts": time.time() - 2.5 * 86400})
     await pipeline.publish(TOPIC, 5)
     assert dest.messages[0][1]["items"][0]["earlier"] == "2 days old"
+
+
+async def test_news_shortlist_ranks_across_topics_and_reviews_keyword_misses(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path, profile={"products": ["Acme VPN"]})
+    security = {**TOPIC, "digest_channel": "#news"}
+    general = {"name": "General", "digest_channel": "#news"}
+    pipeline.keywords.seed_defaults(security["name"], ["CVE", "breach"], [])
+    pipeline.keywords.seed_defaults(general["name"], ["research"], [])
+    false_match = {
+        **ARTICLE,
+        "link": "https://source.test/contracts",
+        "title": "Court rules on a breach of contract",
+        "summary": "Civil case ends.",
+    }
+    keyword_miss = {
+        **ARTICLE,
+        "link": "https://source.test/vpn",
+        "title": "Vendor rushes a fix after intruders compromise a VPN",
+        "summary": "Fix available.",
+    }
+    personal = {
+        **ARTICLE,
+        "link": "https://source.test/acme",
+        "title": "Acme VPN retires a legacy feature",
+        "summary": "Upgrade is needed.",
+    }
+    pipeline.store.ingest(security["name"], SOURCE, [false_match, keyword_miss, personal])
+    ingest(pipeline, personal, general)
+
+    async def judge(article, profile):
+        return (article["link"] == keyword_miss["link"], "Reviewed")
+
+    pipeline.summarizer.judge_relevance.side_effect = judge
+    pool = [(security, None), (general, None)]
+    await pipeline.publish_shortlist(pool, "#news", 5, lambda: True)
+    [(topic, body, channel, _)] = dest.messages
+    assert (topic, channel) == ("News", "#news")
+    assert [item["headline"] for item in body["items"]] == [
+        personal["title"],
+        keyword_miss["title"],
+    ]
+    assert body["more"] == []
+    await pipeline.publish_shortlist(pool, "#news", 5, lambda: True)
+    assert len(dest.messages) == 1

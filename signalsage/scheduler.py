@@ -1,7 +1,6 @@
 """APScheduler-based digest scheduler — one job registered per topic."""
 
 import logging
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from datetime import time as dtime
@@ -126,11 +125,21 @@ class DigestScheduler:
             settings=pipeline_settings,
         )
         self._topics = []
+        self._news_topics: list[dict] = []
+        self._news = self.pipeline.settings.get("news_shortlist") or {}
         for topic in watchlist.get("topics", []):
             name = topic.get("name", "Unnamed")
             self._watch_keywords.seed_defaults(
                 name, topic.get("keywords") or [], topic.get("exclude_keywords") or []
             )
+            if (
+                self._news.get("channel")
+                and topic.get("digest_channel") == self._news["channel"]
+                and not topic.get("watch_mode")
+            ):
+                self._news_topics.append(topic)
+                self._topics.append(topic)
+                continue
             try:
                 if topic.get("watch_mode"):
                     trigger = IntervalTrigger(
@@ -154,6 +163,12 @@ class DigestScheduler:
                     self.pipeline.always_deliver.add(name)
             except ValueError as exc:
                 logger.error("Skipping topic '%s': %s", name, exc)
+        if self._news_topics:
+            self._scheduler.add_job(
+                self._publish_news,
+                _parse_cron(self._news["schedule"], timezone),
+                id="news_shortlist",
+            )
         # Every source by URL (topic files and the central list), and the central
         # sources that belong to no topic: collected on their own, for routing only.
         for topic in self._topics:
@@ -207,8 +222,7 @@ class DigestScheduler:
             except Exception:
                 logger.exception("Routing failed; stories stay with their own topics")
         await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
-        if self.summarizer is not None:
-            await self._urgent_pass()
+        await self._urgent_pass()
 
     async def _urgent_pass(self):
         """Post any topic's urgent stories to ``digest.urgent.channel`` straight away.
@@ -227,8 +241,7 @@ class DigestScheduler:
         if not channel or not self._in_active_hours():
             return
         base = list(cfg.get("alert_keywords") or [])
-        cap = int(cfg.get("max_per_day", 10))
-        destinations = [d for d, _, _ in self.pipeline.destinations({"digest_channel": channel})]
+        topics: list[tuple[dict, list[str] | None]] = []
         for topic in self._topics:
             if topic.get("urgent") is False:
                 continue
@@ -240,24 +253,23 @@ class DigestScheduler:
                 terms = list(dict.fromkeys([*base, *(topic.get("alert_keywords") or []), *own]))
             if not terms and not alert_min_affected(topic, urgent_route=True):
                 continue
-            since = time.time() - 86400
-            sent = max(
-                [await self.store.acall("urgent_count", d, since) for d in destinations] or [0]
+            topics.append((topic, terms))
+        if topics:
+            await self.pipeline.publish_shortlist(
+                topics,
+                channel,
+                int(cfg.get("max_per_day", 10)),
+                self._in_active_hours,
+                urgent=True,
             )
-            if sent >= cap:
-                logger.info("Urgent cap of %d reached; the rest wait for their digests", cap)
-                return
-            try:
-                await self.pipeline.publish(
-                    topic,
-                    min(3, cap - sent),
-                    urgent=True,
-                    alert_terms=terms,
-                    channel=channel,
-                    delivery_allowed=self._in_active_hours,
-                )
-            except Exception:
-                logger.exception("Urgent check failed for %s", topic["name"])
+
+    async def _publish_news(self, scheduled=True):
+        await self.pipeline.publish_shortlist(
+            [(topic, None) for topic in self._news_topics],
+            self._news["channel"],
+            self._top_override or int(self._news.get("top_stories_count", 5)),
+            self._in_active_hours if scheduled else lambda: True,
+        )
 
     async def _retry_delivery(self):
         if self._in_active_hours() or self.pipeline.always_deliver:
@@ -303,13 +315,11 @@ class DigestScheduler:
 
     async def _run_watch_topic(self, topic, progress=None, override_channel=None, scheduled=False):
         added = await self.pipeline.collect_if_idle(topic)
-        if self.summarizer is None:
-            logger.info("Skipping watch publish for %s — no LLM configured", topic["name"])
-            if progress:
-                await progress(
-                    "Watch alerts unavailable (no LLM configured); feed collection is still running."
-                )
-            return bool(added)
+        if topic.get("urgent_keywords") and topic.get("urgent") is not False:
+            try:
+                await self._urgent_pass()
+            except Exception:
+                logger.exception("Urgent publish failed; checking the watch destination")
         await self.pipeline.publish(
             topic,
             self._top_n(topic),
@@ -341,10 +351,15 @@ class DigestScheduler:
 
     def get_topics(self) -> list[tuple[str, list[str], object]]:
         """Return (name, tags, next_run_time) for all scheduled digest and watch-mode topics."""
-        return [
-            (job.args[0]["name"], job.args[0].get("tags", []), getattr(job, "next_run_time", None))
+        scheduled = {
+            job.args[0]["name"]: getattr(job, "next_run_time", None)
             for job in self._scheduler.get_jobs()
-            if job.id.startswith("digest_") or job.id.startswith("watch_")
+            if job.id.startswith(("digest_", "watch_"))
+        }
+        news_next = getattr(self._scheduler.get_job("news_shortlist"), "next_run_time", None)
+        return [
+            (topic["name"], topic.get("tags", []), scheduled.get(topic["name"], news_next))
+            for topic in self._topics
         ]
 
     async def run_topic_now(self, topic_query: str, progress=None, override_channel=None) -> bool:
@@ -364,35 +379,11 @@ class DigestScheduler:
         Returns True if a matching topic was found and triggered, False otherwise.
         """
         query = topic_query.strip().lower()
-        jobs = [
-            j
-            for j in self._scheduler.get_jobs()
-            if j.id.startswith("digest_") or j.id.startswith("watch_")
-        ]
-
-        async def _dispatch(job) -> None:
-            topic = job.args[0]
-            logger.info("Triggering on-demand digest for topic '%s'", topic["name"])
-            if job.id.startswith("watch_"):
-                await self._run_watch_topic(
-                    topic, progress=progress, override_channel=override_channel
-                )
-            else:
-                await self._run_topic(topic, progress=progress, override_channel=override_channel)
-
-        # Pass 1: exact tag match
-        for job in jobs:
-            tags = [t.lower() for t in job.args[0].get("tags", [])]
-            if query in tags:
-                await _dispatch(job)
-                return True
-
-        # Pass 2: partial name match
-        for job in jobs:
-            name = job.args[0]["name"].lower()
-            if query in name or name in query:
-                await _dispatch(job)
-                return True
+        topic = self.find_watch_topic(query)
+        if topic is not None:
+            run = self._run_watch_topic if topic.get("watch_mode") else self._run_topic
+            await run(topic, progress=progress, override_channel=override_channel)
+            return True
 
         logger.warning("No topic matching query '%s'", topic_query)
         return False
@@ -403,6 +394,8 @@ class DigestScheduler:
             if job.id.startswith("digest_"):
                 logger.info("Triggering on-demand digest for topic '%s'", job.args[0]["name"])
                 await self._run_topic(job.args[0], override_channel=override_channel)
+            elif job.id == "news_shortlist":
+                await self._publish_news(scheduled=False)
             elif job.id.startswith("watch_"):
                 logger.info("Triggering on-demand poll for watch topic '%s'", job.args[0]["name"])
                 await self._run_watch_topic(job.args[0], override_channel=override_channel)
@@ -410,16 +403,13 @@ class DigestScheduler:
     def find_watch_topic(self, topic_query: str) -> dict | None:
         """Return the watch-mode topic dict matching *topic_query* by tag or name, or None."""
         query = topic_query.strip().lower()
-        jobs = [j for j in self._scheduler.get_jobs() if j.id.startswith(("watch_", "digest_"))]
-
-        for job in jobs:
-            tags = [t.lower() for t in job.args[0].get("tags", [])]
-            if query in tags:
-                return job.args[0]
-        for job in jobs:
-            name = job.args[0]["name"].lower()
+        for topic in self._topics:
+            if query in [tag.lower() for tag in topic.get("tags", [])]:
+                return topic
+        for topic in self._topics:
+            name = topic["name"].lower()
             if query in name or name in query:
-                return job.args[0]
+                return topic
         return None
 
     def get_watch_topic_names(self) -> list[str]:

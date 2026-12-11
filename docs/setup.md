@@ -188,7 +188,7 @@ Gemini API. The free tier is enough for this bot.
    GEMINI_MODEL=gemini-flash-lite-latest
    ```
 
-Without a key the bot still enriches IOCs; it just posts no digests. Free-tier
+Without a key the bot still enriches IOCs, collects feeds, and posts facts-only alerts. Free-tier
 quotas are per model and change often (check your project in AI Studio), and
 Google may use free-tier prompts to improve its products. The bot batches up to
 8 articles per call and spaces calls 6 s apart to stay inside them.
