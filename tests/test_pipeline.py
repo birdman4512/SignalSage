@@ -830,3 +830,45 @@ async def test_scheduler_collects_when_summarizer_is_none(tmp_path):
     await scheduler._run_topic(TOPIC, progress=progress)
     progress.assert_awaited_once()
     assert "no LLM configured" in progress.call_args.args[0]
+
+
+async def test_story_judged_relevant_but_past_the_cut_posts_later_without_rejudging(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.profile = {"geography": ["Linux"]}  # score 2.0 < 2.5 -> goes to judge_relevance
+    topic = {**TOPIC, "headline_count": 0}
+    for n in (1, 2):
+        ingest(
+            pipeline,
+            {
+                "title": f"Linux kernel update {n}",
+                "summary": f"Linux release {n} notes.",
+                "link": f"https://source.test/linux{n}",
+                "published_ts": None,
+            },
+        )
+    await pipeline.publish(topic, 1)
+    assert pipeline.summarizer.judge_relevance.await_count == 2  # the window is top_n * 2
+    assert len(dest.messages) == 1
+
+    await pipeline.publish(topic, 1)
+    # The leftover posts on the next run on its remembered verdict.
+    assert pipeline.summarizer.judge_relevance.await_count == 2
+    assert len(dest.messages) == 2
+    posted = [m[1]["items"][0]["headline"] for m in dest.messages]
+    assert sorted(posted) == ["Linux kernel update 1", "Linux kernel update 2"]
+
+
+def test_ranking_lets_leftovers_fade_against_fresh_stories():
+    from signalsage.digest.stages import _rank_key
+
+    now = 1_000_000_000.0
+    run = SimpleNamespace(topic={}, pipeline=SimpleNamespace(settings={}))
+    fresh = {"relevance_score": 4.0, "published_ts": now - 3600}
+    yesterday = {"relevance_score": 4.3, "published_ts": now - 86400}
+    last_week = {"relevance_score": 6.0, "published_ts": now - 6 * 86400}
+    order = sorted([last_week, yesterday, fresh], key=_rank_key(run, now), reverse=True)
+    assert order == [fresh, yesterday, last_week]
+
+    run.topic["age_penalty_per_day"] = 0  # off: score alone, as before
+    order = sorted([last_week, yesterday, fresh], key=_rank_key(run, now), reverse=True)
+    assert order == [last_week, yesterday, fresh]

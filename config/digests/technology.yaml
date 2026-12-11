@@ -2,6 +2,7 @@
 name: "Technology"
 description: "Technology industry news: major products, platforms, big tech companies, software and hardware."
 tags: [tech, technology]        # !digest tech
-schedule: "30 8,12,16 * * *"     # half past, so it doesn't queue behind the on-the-hour topics
+schedule: "30 8,10,12,14,16 * * *"    # half past, so it doesn't queue behind the on-the-hour topics
 top_stories_count: 3
+headline_count: 3
 digest_channel: "#news"

@@ -228,6 +228,10 @@ async def score(run: Run) -> None:
             # Routing already judged it relevant here; don't ask again.
             value = run.threshold
             reasons.append(f"Routed: {article['routed']}")
+        elif article.get("judged_relevant") and not veto and value < run.threshold:
+            # An earlier run's model said relevant, but it missed the cut then.
+            value = run.threshold
+            reasons.append("Judged relevant in an earlier run")
         if veto or value <= 0:
             await run.reject(article, value, reasons)
             continue
@@ -286,12 +290,28 @@ async def cluster(run: Run) -> None:
     run.clustered = await asyncio.to_thread(_cluster, run)
 
 
-def _cluster(run: Run) -> list[dict]:
-    ranked = sorted(
-        run.candidates,
-        key=lambda a: (a["relevance_score"], a.get("published_ts") or 0),
-        reverse=True,
+def _rank_key(run: Run, now: float):
+    """Score, less ``age_penalty_per_day`` for each day since the story appeared.
+
+    Stories that missed one run's cut stay candidates for later runs; the
+    penalty lets them compete with fresh ones without a strong but days-old
+    story outranking today's news. Only ordering uses it; thresholds don't.
+    """
+    per_day = float(
+        run.topic.get("age_penalty_per_day", run.pipeline.settings.get("age_penalty_per_day", 0.5))
     )
+
+    def key(article: dict) -> tuple[float, float]:
+        seen = article.get("published_ts") or article.get("collected") or now
+        days = max(0.0, now - float(seen)) / 86400
+        return (article["relevance_score"] - per_day * days, article.get("published_ts") or 0)
+
+    return key
+
+
+def _cluster(run: Run) -> list[dict]:
+    rank = _rank_key(run, time.time())
+    ranked = sorted(run.candidates, key=rank, reverse=True)
     clustered: list[dict] = []
     for article in ranked:
         vec_a = run.cand_vecs.get(article["id"])
@@ -317,7 +337,7 @@ def _cluster(run: Run) -> list[dict]:
                 rep["reasons"].append(f"Covered by {len(others) + 1} sources")
         else:
             clustered.append(article)
-    clustered.sort(key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True)
+    clustered.sort(key=rank, reverse=True)
     return clustered
 
 
@@ -401,6 +421,21 @@ async def select(run: Run) -> None:
             run.metrics["failed"] += 1
             p._generation_retry[article["id"]] = time.monotonic() + 300
             logger.warning("Article %s remains pending: %s", article["id"][:12], exc)
+    # Judged relevant but past the cut: remember the verdict, so a later run
+    # can pick the story without paying for the same model call again.
+    for article in window:
+        verdict = verdicts.get(article["id"])
+        if article["id"] in run.tried or not isinstance(verdict, tuple) or not verdict[0]:
+            continue
+        await run.store.acall(
+            "decision",
+            run.topic["name"],
+            article["id"],
+            run.profile_key,
+            "relevant",
+            article["relevance_score"],
+            [*article["reasons"], verdict[1]],
+        )
 
 
 def summary_mode(topic: dict, article: dict) -> str:

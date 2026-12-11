@@ -78,7 +78,7 @@ def validate_config(config: dict) -> dict:
         ):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}")
-        for key in ("max_per_source", "repost_window_hours"):
+        for key in ("max_per_source", "repost_window_hours", "age_penalty_per_day"):
             if key in digest:
                 _positive_number(digest[key], f"digest.{key}", allow_zero=True)
         if "gemini_fallback_models" in digest:
@@ -224,10 +224,9 @@ def _validate_stage_options(topic: dict, path: str) -> None:
     for key in ("urgent_keywords", "alert_keywords"):
         if not isinstance(topic.get(key) or [], list):
             raise ConfigError(f"{path}.{key} must be a list")
-    if "repost_window_hours" in topic:
-        _positive_number(
-            topic["repost_window_hours"], f"{path}.repost_window_hours", allow_zero=True
-        )
+    for key in ("repost_window_hours", "age_penalty_per_day"):
+        if key in topic:
+            _positive_number(topic[key], f"{path}.{key}", allow_zero=True)
     if "alert_min_affected" in topic:
         value = topic["alert_min_affected"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:

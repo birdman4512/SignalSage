@@ -165,7 +165,8 @@ class ArticleStore:
         cutoff = time.time() - max_age_days * 86400 if max_age_days else 0.0
         with self.connect() as db:
             rows = db.execute(
-                """SELECT a.*, t.routed FROM articles a JOIN topic_articles t ON t.article=a.id
+                """SELECT a.*, t.routed, t.state AS topic_state, t.profile AS topic_profile
+                FROM articles a JOIN topic_articles t ON t.article=a.id
                 WHERE t.topic=? AND a.collected>=?
                 AND (t.state!='rejected' OR t.profile!=? OR t.profile IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM articles newer
@@ -173,7 +174,12 @@ class ArticleStore:
                 ORDER BY a.collected DESC""",
                 (topic, cutoff, profile),
             ).fetchall()
-        articles = [self._article(row) for row in rows]
+        articles = []
+        for row in rows:
+            article = self._article(row)
+            if row["topic_state"] == "relevant" and row["topic_profile"] == profile:
+                article["judged_relevant"] = True  # a past run's model verdict; don't ask again
+            articles.append(article)
         return [a for a in articles if (a.get("published_ts") or cutoff) >= cutoff]
 
     @staticmethod
