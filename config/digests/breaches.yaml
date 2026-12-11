@@ -1,7 +1,8 @@
 # One digest topic per file. See template.yaml.example for the full field reference.
 # Breach news: verified breach datasets (HIBP), breach reporting and Australia's
 # privacy regulator. Ransomware leak-site listings are the Ransomware Leak Sites
-# watch topic (leak-sites.yaml), posted as they appear in the same channel.
+# watch topic (leak-sites.yaml), posted as they appear in BREACHES_CHANNEL; this
+# digest goes to #news with the other news topics.
 name: "Breaches & Leaks"
 description: "Data breaches, ransomware attacks and data leaks hitting organisations, especially in Australia: who was hit, what data was taken, and breach notifications."
 tags: [breaches, breach, leaks]   # !digest breaches
@@ -49,5 +50,5 @@ alert_keywords:
   - "Medicare"
   - "tax file numbers"
   - "passport numbers"
-digest_channel: "${BREACHES_CHANNEL:-#breaches}"
+digest_channel: "#news"
 # Sources: config/sources.yaml (topics: ["Breaches & Leaks"]).
