@@ -6,8 +6,9 @@
 name: "Breaches & Leaks"
 description: "Data breaches, ransomware attacks and data leaks hitting organisations, especially in Australia: who was hit, what data was taken, and breach notifications."
 tags: [breaches, breach, leaks]   # !digest breaches
-schedule: "0 7,10,13,16 * * *"    # every three hours through the working day
-top_stories_count: 5
+schedule: "0 8,10,12,14,16 * * *"     # every two hours, 8am-4pm (Sat skips 8am, Sun quiet)
+top_stories_count: 3
+headline_count: 3
 keywords:
   - "data breach"
   - "breach"

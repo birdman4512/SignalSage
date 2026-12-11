@@ -211,3 +211,11 @@ def test_repost_window_hours_must_be_non_negative():
         validate_config({"digest": {"repost_window_hours": -1}})
     with pytest.raises(ConfigError, match="repost_window_hours"):
         validate_config({"digest": {"repost_window_hours": "24"}})
+
+
+def test_age_penalty_per_day_must_be_a_non_negative_number():
+    from signalsage.config import ConfigError, validate_digests
+
+    validate_digests({"topics": [{"name": "T", "sources": [], "age_penalty_per_day": 0}]})
+    with pytest.raises(ConfigError, match="age_penalty_per_day"):
+        validate_digests({"topics": [{"name": "T", "sources": [], "age_penalty_per_day": -1}]})

@@ -86,11 +86,28 @@ async def test_urgent_story_goes_to_urgent_channel_and_digest_skips_it(tmp_path)
 
 async def test_old_matches_wait_for_the_digest(tmp_path):
     pipeline, store, sent = make(tmp_path)
-    two_days_ago = time.time() - 2 * 86400
-    store.ingest(TOPIC["name"], SOURCE, [story(1, "CVE-2026-0001 zero-day", two_days_ago)])
-
+    now = time.time()
+    store.ingest(
+        TOPIC["name"],
+        SOURCE,
+        [
+            story(1, "CVE-2026-0001 zero-day", now - 2 * 86400),
+            story(2, "CVE-2026-0002 zero-day", now - 20 * 3600),  # most of a day: not urgent
+            story(3, "CVE-2026-0003 zero-day", now - 10 * 3600),  # overnight: still urgent
+        ],
+    )
     await pipeline.publish(TOPIC, 3, urgent=True, alert_terms=["zero-day"], channel="#general")
-    assert sent == []
+    assert [s["items"][0]["headline"] for _, s, _ in sent] == ["CVE-2026-0003 zero-day"]
+
+
+async def test_urgent_max_age_is_configurable(tmp_path):
+    pipeline, store, sent = make(tmp_path)
+    pipeline.settings["urgent"] = {**URGENT, "max_age_hours": 24}
+    store.ingest(
+        TOPIC["name"], SOURCE, [story(1, "CVE-2026-0001 zero-day", time.time() - 20 * 3600)]
+    )
+    await pipeline.publish(TOPIC, 3, urgent=True, alert_terms=["zero-day"], channel="#general")
+    assert len(sent) == 1
 
 
 async def test_watch_topic_alerts_do_not_count_toward_the_cap(tmp_path):

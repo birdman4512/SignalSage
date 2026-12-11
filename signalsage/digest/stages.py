@@ -36,8 +36,16 @@ from .summarizer import SummaryValidationError, excerpt_summary
 
 logger = logging.getLogger(__name__)
 
-# The global urgent route only posts stories published (or first seen) this recently.
-URGENT_MAX_AGE_SECONDS = 86400
+# The global urgent route only posts stories published (or first seen) this
+# recently; digest.urgent.max_age_hours overrides it. 12 h still covers what was
+# published overnight (quiet hours) for the morning, but a day-old story isn't urgent.
+URGENT_MAX_AGE_SECONDS = 12 * 3600
+
+
+def urgent_max_age_seconds(settings: dict) -> float:
+    hours = (settings.get("urgent") or {}).get("max_age_hours")
+    return float(hours) * 3600 if hours is not None else URGENT_MAX_AGE_SECONDS
+
 
 SUMMARY_MODES = ("auto", "llm", "facts")
 
@@ -79,6 +87,8 @@ class Run:
     selected: list[dict] = field(default_factory=list)
     tried: set[str] = field(default_factory=set)
     headlines: list[dict] = field(default_factory=list)
+    # Per destination, like reservations but counting headline-only links too.
+    headline_reservations: dict = field(default_factory=dict)
 
     @property
     def store(self):
@@ -229,6 +239,10 @@ async def score(run: Run) -> None:
             # Routing already judged it relevant here; don't ask again.
             value = run.threshold
             reasons.append(f"Routed: {article['routed']}")
+        elif article.get("judged_relevant") and not veto and value < run.threshold:
+            # An earlier run's model said relevant, but it missed the cut then.
+            value = run.threshold
+            reasons.append("Judged relevant in an earlier run")
         if veto or value <= 0:
             await run.reject(article, value, reasons)
             continue
@@ -283,6 +297,7 @@ async def alert(run: Run) -> None:
         run.candidates = keep
     terms = run.alert_terms if run.alert_terms is not None else run.topic.get("alert_keywords")
     minimum = alert_min_affected(run.topic, run.urgent_route)
+    max_age = urgent_max_age_seconds(run.pipeline.settings)
     if not terms and not minimum and run.topic.get("filter") and not run.urgent_route:
         return
     keep = []
@@ -293,7 +308,7 @@ async def alert(run: Run) -> None:
             continue
         # Urgent means new: older matches wait for the normal digest.
         when = article.get("published_ts") or article.get("collected") or run.started
-        if run.urgent_route and when < run.started - URGENT_MAX_AGE_SECONDS:
+        if run.urgent_route and when < run.started - max_age:
             continue
         keep.append(article)
     run.candidates = keep
@@ -305,12 +320,45 @@ async def cluster(run: Run) -> None:
     run.clustered = await asyncio.to_thread(_cluster, run)
 
 
-def _cluster(run: Run) -> list[dict]:
-    ranked = sorted(
-        run.candidates,
-        key=lambda a: (a["relevance_score"], a.get("published_ts") or 0),
-        reverse=True,
+def _rank_key(run: Run, now: float):
+    """Score, less ``age_penalty_per_day`` for each day since the story appeared.
+
+    Stories that missed one run's cut stay candidates for later runs; the
+    penalty lets them compete with fresh ones without a strong but days-old
+    story outranking today's news. Only ordering uses it; thresholds don't.
+    """
+    per_day = float(
+        run.topic.get("age_penalty_per_day", run.pipeline.settings.get("age_penalty_per_day", 0.5))
     )
+
+    def key(article: dict) -> tuple[float, float]:
+        seen = article.get("published_ts") or article.get("collected") or now
+        days = max(0.0, now - float(seen)) / 86400
+        return (article["relevance_score"] - per_day * days, article.get("published_ts") or 0)
+
+    return key
+
+
+def earlier_label(run: Run, article: dict, now: float) -> str:
+    """ "earlier headline" and/or "N days old" for a story posted after its moment.
+
+    Python-owned, never from the model. A story shown before as a headline-only
+    link is in a destination's headline snapshot but not its full one.
+    """
+    parts = []
+    keys = {article["id"], article.get("identity")}
+    if any(keys & ids for ids, _ in run.headline_reservations.values()):
+        parts.append("earlier headline")
+    seen = article.get("published_ts") or article.get("collected") or now
+    days = int(max(0.0, now - float(seen)) // 86400)
+    if days:
+        parts.append(f"{days} day{'s' if days > 1 else ''} old")
+    return ", ".join(parts)
+
+
+def _cluster(run: Run) -> list[dict]:
+    rank = _rank_key(run, time.time())
+    ranked = sorted(run.candidates, key=rank, reverse=True)
     clustered: list[dict] = []
     for article in ranked:
         vec_a = run.cand_vecs.get(article["id"])
@@ -336,7 +384,7 @@ def _cluster(run: Run) -> list[dict]:
                 rep["reasons"].append(f"Covered by {len(others) + 1} sources")
         else:
             clustered.append(article)
-    clustered.sort(key=lambda a: (a["relevance_score"], a.get("published_ts") or 0), reverse=True)
+    clustered.sort(key=rank, reverse=True)
     return clustered
 
 
@@ -412,6 +460,7 @@ async def select(run: Run) -> None:
                 run.include,
                 enrichers=enrichers,
             )
+            article["earlier"] = earlier_label(run, article, time.time())
             run.selected.append(article)
         except TranscriptPending as exc:
             run.metrics["deferred"] = run.metrics.get("deferred", 0) + 1
@@ -420,6 +469,21 @@ async def select(run: Run) -> None:
             run.metrics["failed"] += 1
             p._generation_retry[article["id"]] = time.monotonic() + 300
             logger.warning("Article %s remains pending: %s", article["id"][:12], exc)
+    # Judged relevant but past the cut: remember the verdict, so a later run
+    # can pick the story without paying for the same model call again.
+    for article in window:
+        verdict = verdicts.get(article["id"])
+        if article["id"] in run.tried or not isinstance(verdict, tuple) or not verdict[0]:
+            continue
+        await run.store.acall(
+            "decision",
+            run.topic["name"],
+            article["id"],
+            run.profile_key,
+            "relevant",
+            article["relevance_score"],
+            [*article["reasons"], verdict[1]],
+        )
 
 
 def summary_mode(topic: dict, article: dict) -> str:
@@ -488,7 +552,8 @@ async def summarize(run: Run) -> None:
 async def headlines(run: Run) -> None:
     """The next-best confident matches ride along as headline-only links.
 
-    No model work, and once shown they count as delivered.
+    No model work. A story shown this way is never a headline link again, but
+    stays a candidate: a later, quieter run can still summarize it.
     """
     count = (
         0
@@ -502,6 +567,13 @@ async def headlines(run: Run) -> None:
         if (
             article["id"] in run.tried
             or article["relevance_score"] < run.threshold
+            or (
+                run.headline_reservations
+                and all(
+                    run.store.reserved(shown, article, vec_a, run.recent_vecs)
+                    for shown in run.headline_reservations.values()
+                )
+            )
             or any(
                 similar_story(article, other, vec_a, run.cand_vecs.get(other["id"]))
                 for other in run.selected + run.headlines
@@ -527,12 +599,11 @@ async def enqueue(run: Run) -> None:
         ]
         if not articles:
             continue
+        shown = run.headline_reservations.get(destination, run.reservations[destination])
         extras = [
             a
             for a in run.headlines
-            if not run.store.reserved(
-                run.reservations[destination], a, run.cand_vecs.get(a["id"]), run.recent_vecs
-            )
+            if not run.store.reserved(shown, a, run.cand_vecs.get(a["id"]), run.recent_vecs)
         ]
         # "combined": every story in one message. "individual": one message
         # per story, with the headline-only extras on the last one.
@@ -554,7 +625,7 @@ async def enqueue(run: Run) -> None:
                     run.topic["name"], body["summary"], body["meta"]
                 )
             await run.store.acall(
-                "enqueue", destination, run.topic["name"], body, group + group_extras
+                "enqueue", destination, run.topic["name"], body, group, group_extras
             )
         run.metrics["queued"] += len(articles)
         run.metrics["headlines"] = len(extras)

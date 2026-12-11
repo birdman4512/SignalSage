@@ -252,6 +252,7 @@ class DigestPipeline:
             "url": article.get("external_url") or article["link"],
             "discussion_url": article.get("discussion_url") or "",
             "other_sources": article.get("other_sources") or [],
+            "earlier": article.get("earlier") or "",
             "icon": "📰",
             "severity": "low",
             "summary": summary["summary"],
@@ -452,6 +453,10 @@ class DigestPipeline:
             dest: await self.store.acall("reservations", dest, repost_hours)
             for dest, _, _ in destinations
         }
+        headline_reservations = {
+            dest: await self.store.acall("reservations", dest, repost_hours, include_headlines=True)
+            for dest, _, _ in destinations
+        }
         run = Run(
             pipeline=self,
             topic=topic,
@@ -472,6 +477,7 @@ class DigestPipeline:
             },
             destinations=destinations,
             reservations=reservations,
+            headline_reservations=headline_reservations,
             urgent_seen=urgent_seen,
             defer_terms=defer_terms,
             include=include,
@@ -488,7 +494,7 @@ class DigestPipeline:
             recent_ids = list(
                 {
                     other["id"]
-                    for _, recent in [*reservations.values(), *urgent_seen]
+                    for _, recent in [*headline_reservations.values(), *urgent_seen]
                     for other in recent
                     if other.get("id")
                 }

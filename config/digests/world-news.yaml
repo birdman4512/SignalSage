@@ -4,6 +4,7 @@
 name: "World News"
 description: "Major international news: world events, conflicts, diplomacy and disasters outside Australia."
 tags: [world, breaking]         # !digest world
-schedule: "30 8,12,16 * * *"     # half past, so it doesn't queue behind the on-the-hour topics
+schedule: "30 8,10,12,14,16 * * *"    # half past, so it doesn't queue behind the on-the-hour topics
 top_stories_count: 3
+headline_count: 3
 digest_channel: "#news"
