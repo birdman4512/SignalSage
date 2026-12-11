@@ -130,6 +130,7 @@ digest:
   urgent:
     channel: "#general"
     max_per_day: 10
+    max_age_hours: 12              # older stories (by publish time, else first seen) wait for the digest
     alert_keywords:
       - "actively exploited"
       - "exploited in the wild"

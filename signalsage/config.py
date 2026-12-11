@@ -125,6 +125,8 @@ def validate_config(config: dict) -> dict:
             _validate_digest_channel(urgent.get("channel"), "digest.urgent.channel", required=True)
             if "max_per_day" in urgent:
                 _positive_number(urgent["max_per_day"], "digest.urgent.max_per_day")
+            if "max_age_hours" in urgent:
+                _positive_number(urgent["max_age_hours"], "digest.urgent.max_age_hours")
             if not isinstance(urgent.get("alert_keywords") or [], list):
                 raise ConfigError("digest.urgent.alert_keywords must be a list")
     return config

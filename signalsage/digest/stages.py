@@ -36,8 +36,16 @@ from .summarizer import SummaryValidationError, excerpt_summary
 
 logger = logging.getLogger(__name__)
 
-# The global urgent route only posts stories published (or first seen) this recently.
-URGENT_MAX_AGE_SECONDS = 86400
+# The global urgent route only posts stories published (or first seen) this
+# recently; digest.urgent.max_age_hours overrides it. 12 h still covers what was
+# published overnight (quiet hours) for the morning, but a day-old story isn't urgent.
+URGENT_MAX_AGE_SECONDS = 12 * 3600
+
+
+def urgent_max_age_seconds(settings: dict) -> float:
+    hours = (settings.get("urgent") or {}).get("max_age_hours")
+    return float(hours) * 3600 if hours is not None else URGENT_MAX_AGE_SECONDS
+
 
 SUMMARY_MODES = ("auto", "llm", "facts")
 
@@ -267,6 +275,7 @@ async def alert(run: Run) -> None:
         return
     terms = run.alert_terms if run.alert_terms is not None else run.topic.get("alert_keywords")
     minimum = alert_min_affected(run.topic, run.urgent_route)
+    max_age = urgent_max_age_seconds(run.pipeline.settings)
     if not terms and not minimum and run.topic.get("filter") and not run.urgent_route:
         return
     keep = []
@@ -280,7 +289,7 @@ async def alert(run: Run) -> None:
             continue
         # Urgent means new: older matches wait for the normal digest.
         when = article.get("published_ts") or article.get("collected") or run.started
-        if run.urgent_route and when < run.started - URGENT_MAX_AGE_SECONDS:
+        if run.urgent_route and when < run.started - max_age:
             continue
         keep.append(article)
     run.candidates = keep
