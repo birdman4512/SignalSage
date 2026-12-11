@@ -86,6 +86,8 @@ def _combined_embed(topic_name: str, summary: str, meta: dict) -> discord.Embed:
             header = f"{number}**{heading}**" + (f" · {source}" if source else "")
             if others:
                 header += f" · +{len(others)} more"
+            if earlier := str(item.get("earlier") or "")[:60]:
+                header += f" · 🕒 {earlier}"
             if discussion and discussion != url:
                 header += f" · [comments]({discussion})"
             body = str(item.get("summary", ""))[:summary_cap]

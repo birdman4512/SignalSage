@@ -311,6 +311,23 @@ def _rank_key(run: Run, now: float):
     return key
 
 
+def earlier_label(run: Run, article: dict, now: float) -> str:
+    """ "earlier headline" and/or "N days old" for a story posted after its moment.
+
+    Python-owned, never from the model. A story shown before as a headline-only
+    link is in a destination's headline snapshot but not its full one.
+    """
+    parts = []
+    keys = {article["id"], article.get("identity")}
+    if any(keys & ids for ids, _ in run.headline_reservations.values()):
+        parts.append("earlier headline")
+    seen = article.get("published_ts") or article.get("collected") or now
+    days = int(max(0.0, now - float(seen)) // 86400)
+    if days:
+        parts.append(f"{days} day{'s' if days > 1 else ''} old")
+    return ", ".join(parts)
+
+
 def _cluster(run: Run) -> list[dict]:
     rank = _rank_key(run, time.time())
     ranked = sorted(run.candidates, key=rank, reverse=True)
@@ -415,6 +432,7 @@ async def select(run: Run) -> None:
                 run.include,
                 enrichers=enrichers,
             )
+            article["earlier"] = earlier_label(run, article, time.time())
             run.selected.append(article)
         except TranscriptPending as exc:
             run.metrics["deferred"] = run.metrics.get("deferred", 0) + 1

@@ -373,6 +373,8 @@ async def test_one_combined_post_with_headline_only_extras(tmp_path):
     second_items = {i["headline"] for i in second["items"]}
     assert len(second_items) == 2 and second_items <= first_more
     assert not second_items & first_items
+    assert {i["earlier"] for i in summary["items"]} == {""}  # first run: on time
+    assert {i["earlier"] for i in second["items"]} == {"earlier headline"}
     assert second["more"] == []  # the other two were already headline links
 
     await pipeline.publish(TOPIC, 2)
@@ -911,3 +913,10 @@ def test_ranking_lets_leftovers_fade_against_fresh_stories():
     run.topic["age_penalty_per_day"] = 0  # off: score alone, as before
     order = sorted([last_week, yesterday, fresh], key=_rank_key(run, now), reverse=True)
     assert order == [last_week, yesterday, fresh]
+
+
+async def test_story_posted_days_after_it_appeared_says_how_old(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    ingest(pipeline, {**ARTICLE, "published_ts": time.time() - 2.5 * 86400})
+    await pipeline.publish(TOPIC, 5)
+    assert dest.messages[0][1]["items"][0]["earlier"] == "2 days old"

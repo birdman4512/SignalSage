@@ -252,6 +252,7 @@ class DigestPipeline:
             "url": article.get("external_url") or article["link"],
             "discussion_url": article.get("discussion_url") or "",
             "other_sources": article.get("other_sources") or [],
+            "earlier": article.get("earlier") or "",
             "icon": "📰",
             "severity": "low",
             "summary": summary["summary"],

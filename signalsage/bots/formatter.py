@@ -638,6 +638,8 @@ def _combined_digest_slack(topic_name: str, summary: str, meta: dict) -> list[di
         line = f"{number}*{heading}*" + (f"  ·  _{_escape_mrkdwn(source)}_" if source else "")
         if others:
             line += f"  ·  _+{len(others)} more_"
+        if earlier := str(item.get("earlier") or "")[:60]:
+            line += f"  ·  _🕒 {_escape_mrkdwn(earlier)}_"
         if discussion and discussion != url:
             line += f"  ·  <{discussion}|comments>"
         story = _escape_mrkdwn(str(item.get("summary", ""))[:400])

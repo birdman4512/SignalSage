@@ -195,6 +195,7 @@ def test_combined_slack_renders_images_comments_and_other_sources():
     data = json.loads(summary(1))
     data["items"][0]["discussion_url"] = "https://news.ycombinator.com/item?id=1"
     data["items"][0]["other_sources"] = ["BleepingComputer", "The Record"]
+    data["items"][0]["earlier"] = "earlier headline, 2 days old"
     meta = combined_meta(1, images=["https://example.com/solar.png"])
     blocks = format_digest_slack_message("Solar & Propagation", json.dumps(data), meta=meta)[0][
         "blocks"
@@ -204,6 +205,7 @@ def test_combined_slack_renders_images_comments_and_other_sources():
     )
     story_text = next(b["text"]["text"] for b in blocks if b["type"] == "section")
     assert "+2 more" in story_text
+    assert "_🕒 earlier headline, 2 days old_" in story_text
     assert "<https://news.ycombinator.com/item?id=1|comments>" in story_text
 
 
