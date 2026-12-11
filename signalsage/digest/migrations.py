@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -67,6 +67,9 @@ MIGRATIONS: dict[int, str] = {
         CREATE TABLE IF NOT EXISTS kv_state (
             key TEXT PRIMARY KEY, value TEXT NOT NULL, updated REAL NOT NULL);
     """,
+    # deliveries.headline: shown only as a headline link (the column is added
+    # below), so the story can still get a full summary in a later run.
+    6: "",
 }
 
 
@@ -94,6 +97,10 @@ def migrate(db: sqlite3.Connection) -> None:
             ):
                 if col not in columns:
                     db.execute(f"ALTER TABLE sources ADD COLUMN {col} {col_type}")
+        if version == 6:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(deliveries)")}
+            if "headline" not in columns:
+                db.execute("ALTER TABLE deliveries ADD COLUMN headline INTEGER NOT NULL DEFAULT 0")
         if row is None and version == 1:
             db.execute("INSERT INTO schema_version(version) VALUES(?)", (version,))
         else:

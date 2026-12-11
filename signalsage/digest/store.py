@@ -321,7 +321,7 @@ class ArticleStore:
             )
 
     def reservations(
-        self, destination: str, repost_hours: float = 24.0
+        self, destination: str, repost_hours: float = 24.0, include_headlines: bool = False
     ) -> tuple[set[str], list[dict]]:
         """Snapshot of what *destination* already has: (reserved keys, recent articles).
 
@@ -333,15 +333,18 @@ class ArticleStore:
         Both kinds of key are content fingerprints, so they can't collide.
 
         Pending deliveries count too, preventing simultaneous topic duplicates.
+        Headline-only links count only with *include_headlines*: they keep a
+        story from being a headline link twice, not from a full summary later.
         Take one snapshot per publish run and test candidates with ``reserved``
         rather than calling ``is_reserved`` per candidate, which re-reads and
         re-decodes every recent delivery each time.
         """
+        only = "" if include_headlines else " AND d.headline=0"
         with self.connect() as db:
             ids = {
                 row[0]
                 for row in db.execute(
-                    "SELECT article FROM deliveries WHERE destination=?", (destination,)
+                    "SELECT article FROM deliveries d WHERE destination=?" + only, (destination,)
                 )
             }
             if repost_hours > 0:
@@ -350,7 +353,8 @@ class ArticleStore:
                     for row in db.execute(
                         """SELECT DISTINCT a.identity FROM deliveries d
                         JOIN outbox o ON o.id=d.outbox JOIN articles a ON a.id=d.article
-                        WHERE d.destination=? AND o.created>?""",
+                        WHERE d.destination=? AND o.created>?"""
+                        + only,
                         (destination, time.time() - repost_hours * 3600),
                     )
                 )
@@ -358,7 +362,8 @@ class ArticleStore:
                 json.loads(row[0])
                 for row in db.execute(
                     """SELECT a.data FROM deliveries d JOIN articles a ON a.id=d.article
-                    WHERE d.destination=? AND a.collected>?""",
+                    WHERE d.destination=? AND a.collected>?"""
+                    + only,
                     (destination, time.time() - 7 * 86400),
                 )
             ]
@@ -393,7 +398,17 @@ class ArticleStore:
     def is_reserved(self, destination: str, item: dict, repost_hours: float = 24.0) -> bool:
         return self.reserved(self.reservations(destination, repost_hours), item)
 
-    def enqueue(self, destination: str, topic: str, body: dict, articles: list[dict]) -> str:
+    def enqueue(
+        self,
+        destination: str,
+        topic: str,
+        body: dict,
+        articles: list[dict],
+        headlines: list[dict] | None = None,
+    ) -> str:
+        """Persist one outgoing message: its summarized *articles* and its
+        headline-only links. A headline link doesn't use the story up: a later
+        run may still summarize it, and that delivery replaces the headline one."""
         outbox_id = str(uuid.uuid4())
         with self.connect() as db:
             db.execute(
@@ -401,8 +416,24 @@ class ArticleStore:
                 (outbox_id, destination, topic, json.dumps(body), time.time()),
             )
             for item in articles:
+                # A headline link gives way; a second full delivery still fails
+                # (and rolls the whole message back).
                 db.execute(
-                    "INSERT INTO deliveries(destination,article,outbox) VALUES(?,?,?)",
+                    "DELETE FROM deliveries WHERE destination=? AND article=? AND headline=1",
+                    (destination, item["id"]),
+                )
+                db.execute(
+                    "INSERT INTO deliveries(destination,article,outbox,headline) VALUES(?,?,?,0)",
+                    (destination, item["id"], outbox_id),
+                )
+                db.execute(
+                    "UPDATE topic_articles SET state='pending' WHERE topic=? AND article=?",
+                    (topic, item["id"]),
+                )
+            for item in headlines or []:
+                db.execute(
+                    """INSERT OR IGNORE INTO deliveries(destination,article,outbox,headline)
+                    VALUES(?,?,?,1)""",
                     (destination, item["id"], outbox_id),
                 )
                 db.execute(

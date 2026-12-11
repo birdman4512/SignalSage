@@ -31,6 +31,21 @@ def test_migration_versions_new_database(tmp_path):
     db.close()
 
 
+def test_migration_6_marks_existing_deliveries_as_full_posts(tmp_path):
+    from signalsage.digest.migrations import MIGRATIONS
+
+    db = sqlite3.connect(tmp_path / "articles.sqlite3")
+    with db:
+        db.executescript(MIGRATIONS[1])
+        db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        db.execute("INSERT INTO schema_version VALUES(5)")
+        db.execute("INSERT INTO deliveries VALUES('slack:C1','a1','o1')")
+        migrate(db)
+    assert db.execute("SELECT headline FROM deliveries").fetchone()[0] == 0
+    assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+    db.close()
+
+
 def test_migration_rejects_newer_database(tmp_path):
     db = sqlite3.connect(tmp_path / "articles.sqlite3")
     db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")

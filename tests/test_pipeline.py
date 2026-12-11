@@ -362,9 +362,25 @@ async def test_one_combined_post_with_headline_only_extras(tmp_path):
     assert len(summary["items"]) == 2
     assert len(summary["more"]) == 4  # headline-only, no model call
     assert pipeline.summarizer.summarize_article.await_count == 2
-    # Headlines shown count as delivered, so the next run has nothing new.
+    first_items = {i["headline"] for i in summary["items"]}
+    first_more = {i["headline"] for i in summary["more"]}
+
+    # Headline-only stories stay candidates: the next run summarizes two of
+    # them, and never shows a story as a headline link twice.
     await pipeline.publish(TOPIC, 2)
-    assert len(dest.messages) == 1
+    assert len(dest.messages) == 2
+    _, second, _, _ = dest.messages[1]
+    second_items = {i["headline"] for i in second["items"]}
+    assert len(second_items) == 2 and second_items <= first_more
+    assert not second_items & first_items
+    assert second["more"] == []  # the other two were already headline links
+
+    await pipeline.publish(TOPIC, 2)
+    _, third, _, _ = dest.messages[2]
+    assert {i["headline"] for i in third["items"]} == first_more - second_items
+
+    await pipeline.publish(TOPIC, 2)
+    assert len(dest.messages) == 3  # all six summarized; nothing left
 
 
 @pytest.mark.parametrize("where", ["topic", "global"])
@@ -389,8 +405,13 @@ async def test_individual_post_mode_sends_one_post_per_story(tmp_path, where):
     assert dest.messages[0][1]["more"] == []
     assert len(dest.messages[1][1]["more"]) == 3
     assert len({m[3]["articles"][0] for m in dest.messages}) == 2
+    shown_as_headline = {i["headline"] for i in dest.messages[1][1]["more"]}
     await pipeline.publish(topic, 2)
-    assert len(dest.messages) == 2  # everything shown counts as delivered
+    # Headline links stay candidates: the next run summarizes two of them.
+    assert len(dest.messages) == 4
+    later = {m[1]["items"][0]["headline"] for m in dest.messages[2:]}
+    assert later <= shown_as_headline
+    assert dest.messages[3][1]["more"] == []  # not a headline link twice
 
 
 async def test_stored_titles_with_markup_are_cleaned_in_the_post(tmp_path):
@@ -572,6 +593,24 @@ def test_atomic_enqueue_rolls_back_on_duplicate_reservation(tmp_path):
     with pytest.raises(Exception):
         pipeline.store.enqueue("slack:C123", TOPIC["name"], {}, [article])
     assert pipeline.store.status()["pending_deliveries"] == 1
+
+
+def test_headline_link_gives_way_to_a_later_full_post(tmp_path):
+    pipeline, _ = make_pipeline(tmp_path)
+    ingest(pipeline)
+    article = pipeline.store.candidates(TOPIC["name"], "x")[0]
+    store = pipeline.store
+    store.enqueue("slack:C123", TOPIC["name"], {}, [], [article])
+    assert not store.reserved(store.reservations("slack:C123"), article)
+    assert store.reserved(store.reservations("slack:C123", include_headlines=True), article)
+
+    store.enqueue("slack:C123", TOPIC["name"], {}, [article])  # now summarized
+    assert store.reserved(store.reservations("slack:C123"), article)
+    with pytest.raises(Exception):  # but never summarized twice
+        store.enqueue("slack:C123", TOPIC["name"], {}, [article])
+    # A headline link after a full post changes nothing.
+    store.enqueue("slack:C123", TOPIC["name"], {}, [], [article])
+    assert store.reserved(store.reservations("slack:C123"), article)
 
 
 async def test_stale_backlog_is_never_posted(tmp_path):

@@ -418,6 +418,10 @@ class DigestPipeline:
             dest: await self.store.acall("reservations", dest, repost_hours)
             for dest, _, _ in destinations
         }
+        headline_reservations = {
+            dest: await self.store.acall("reservations", dest, repost_hours, include_headlines=True)
+            for dest, _, _ in destinations
+        }
         run = Run(
             pipeline=self,
             topic=topic,
@@ -438,6 +442,7 @@ class DigestPipeline:
             },
             destinations=destinations,
             reservations=reservations,
+            headline_reservations=headline_reservations,
             urgent_seen=urgent_seen,
             include=include,
             exclude=exclude,
@@ -453,7 +458,7 @@ class DigestPipeline:
             recent_ids = list(
                 {
                     other["id"]
-                    for _, recent in [*reservations.values(), *urgent_seen]
+                    for _, recent in [*headline_reservations.values(), *urgent_seen]
                     for other in recent
                     if other.get("id")
                 }

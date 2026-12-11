@@ -78,6 +78,8 @@ class Run:
     selected: list[dict] = field(default_factory=list)
     tried: set[str] = field(default_factory=set)
     headlines: list[dict] = field(default_factory=list)
+    # Per destination, like reservations but counting headline-only links too.
+    headline_reservations: dict = field(default_factory=dict)
 
     @property
     def store(self):
@@ -504,7 +506,8 @@ async def summarize(run: Run) -> None:
 async def headlines(run: Run) -> None:
     """The next-best confident matches ride along as headline-only links.
 
-    No model work, and once shown they count as delivered.
+    No model work. A story shown this way is never a headline link again, but
+    stays a candidate: a later, quieter run can still summarize it.
     """
     count = (
         0
@@ -518,6 +521,13 @@ async def headlines(run: Run) -> None:
         if (
             article["id"] in run.tried
             or article["relevance_score"] < run.threshold
+            or (
+                run.headline_reservations
+                and all(
+                    run.store.reserved(shown, article, vec_a, run.recent_vecs)
+                    for shown in run.headline_reservations.values()
+                )
+            )
             or any(
                 similar_story(article, other, vec_a, run.cand_vecs.get(other["id"]))
                 for other in run.selected + run.headlines
@@ -543,12 +553,11 @@ async def enqueue(run: Run) -> None:
         ]
         if not articles:
             continue
+        shown = run.headline_reservations.get(destination, run.reservations[destination])
         extras = [
             a
             for a in run.headlines
-            if not run.store.reserved(
-                run.reservations[destination], a, run.cand_vecs.get(a["id"]), run.recent_vecs
-            )
+            if not run.store.reserved(shown, a, run.cand_vecs.get(a["id"]), run.recent_vecs)
         ]
         # "combined": every story in one message. "individual": one message
         # per story, with the headline-only extras on the last one.
@@ -570,7 +579,7 @@ async def enqueue(run: Run) -> None:
                     run.topic["name"], body["summary"], body["meta"]
                 )
             await run.store.acall(
-                "enqueue", destination, run.topic["name"], body, group + group_extras
+                "enqueue", destination, run.topic["name"], body, group, group_extras
             )
         run.metrics["queued"] += len(articles)
         run.metrics["headlines"] = len(extras)
