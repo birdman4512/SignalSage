@@ -46,6 +46,28 @@ def test_migration_6_marks_existing_deliveries_as_full_posts(tmp_path):
     db.close()
 
 
+def test_migration_7_starts_backoff_for_sources_already_failing(tmp_path):
+    db = sqlite3.connect(tmp_path / "articles.sqlite3")
+    with db:
+        migrate(db)
+        # Back to a version 6 database holding sources in each state.
+        db.execute("ALTER TABLE sources DROP COLUMN failing_since")
+        db.execute("UPDATE schema_version SET version=6")
+        db.execute(
+            "INSERT INTO sources(topic,url,last_attempt,status) VALUES('T','u1',100,'error')"
+        )
+        db.execute(
+            "INSERT INTO sources(topic,url,last_attempt,last_success,status) "
+            "VALUES('T','u2',100,50,'error')"
+        )
+        db.execute("INSERT INTO sources(topic,url,last_attempt,status) VALUES('T','u3',100,'ok')")
+        migrate(db)
+    rows = dict(db.execute("SELECT url, failing_since FROM sources").fetchall())
+    assert rows == {"u1": 100, "u2": 50, "u3": None}
+    assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+    db.close()
+
+
 def test_migration_rejects_newer_database(tmp_path):
     db = sqlite3.connect(tmp_path / "articles.sqlite3")
     db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
