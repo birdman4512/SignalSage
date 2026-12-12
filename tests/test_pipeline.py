@@ -153,6 +153,24 @@ async def test_same_url_revision_held_back_across_topics(tmp_path):
     assert len(dest.messages) == 2
 
 
+async def test_stale_revision_does_not_repost_after_window(tmp_path):
+    # A live blog revised an hour after it was posted, still the newest version
+    # 25 h later, is the same news cycle: it must not post again.
+    pipeline, dest = make_pipeline(tmp_path)
+    ingest(pipeline)
+    await pipeline.publish(TOPIC, 5)
+    ingest(pipeline, UPDATED)
+    with pipeline.store.connect() as db:
+        db.execute("UPDATE outbox SET created=created-?", (25 * 3600,))
+        db.execute("UPDATE articles SET collected=collected-?", (24 * 3600,))
+    await pipeline.publish(TOPIC, 5)
+    assert len(dest.messages) == 1
+    # A revision collected a full window after the post is news again.
+    ingest(pipeline, {**UPDATED, "summary": "A third patch fixes the bypass of the second."})
+    await pipeline.publish(TOPIC, 5)
+    assert len(dest.messages) == 2
+
+
 async def test_repost_window_is_configurable(tmp_path):
     pipeline, dest = make_pipeline(tmp_path)
     pipeline.settings["repost_window_hours"] = 48
