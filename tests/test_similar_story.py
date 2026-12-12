@@ -70,3 +70,26 @@ def test_contains_any_matches_like_contains():
         assert contains_any(text, terms) == any(contains(text, t) for t in terms), text
     assert not contains_any("anything", [])
     assert not contains_any("anything", ["", "  "])
+
+
+def test_contains_substring_check_agrees_with_the_pattern():
+    """The substring pre-check may only skip phrases the pattern can't match."""
+    from signalsage.digest.ranking import _phrases_pattern, contains
+
+    terms = ["Exploit", "zero-day", "APT", "llm", "零日", "out of band", "Straße", "c++"]
+    for text in [
+        "HACKERS EXPLOITED A FLAW",
+        "An adaptation of the plan",
+        "New LLMs released",
+        "零日漏洞 found",
+        "Microsoft ships OUT OF BAND patch",
+        "A Zero-Days market",
+        "Die STRASSE ist gesperrt",
+        "Die Straße ist gesperrt",
+        "C++ compilers",
+    ]:
+        for term in terms:
+            pattern = _phrases_pattern((term,))
+            assert pattern is not None
+            assert contains(text, term) == bool(pattern.search(text)), (text, term)
+            assert contains(text, term, text.casefold()) == contains(text, term)

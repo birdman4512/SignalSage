@@ -37,6 +37,7 @@ from .stages import (
     prepare_selected,
     rank_key,
     topic_stages,
+    urgent_fresh,
 )
 from .store import ArticleStore
 from .transcripts import fetch_transcript, select_passages, transcript_url
@@ -450,6 +451,9 @@ class DigestPipeline:
                     if run is None:
                         continue
                     run.defer_preparation = True
+                    # Only new stories can be urgent: dropping the rest first
+                    # spares dedupe and scoring most of an 8-day candidate pool.
+                    run.candidates = urgent_fresh(run)
                     for name in stages[: stages.index("summarize")]:
                         await STAGES[name](run)
                 except Exception:

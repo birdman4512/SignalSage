@@ -103,16 +103,22 @@ _INFLECTION = r"(?:s|es|ed|d|ing|er|ers|ation|ations)?"
 _WORD = r"[^\W\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
 
 
-def contains(text: str, phrase: str) -> bool:
+def contains(text: str, phrase: str, folded: str | None = None) -> bool:
     """Whole-word match that also accepts common English inflections.
 
     "apt" must not match "adaptation", but "llm" should match "LLMs" and
     "exploit" should match "exploited"/"exploitation" — keywords are written
     as base forms, while headlines use whatever form reads naturally.
     Chinese and Japanese phrases match anywhere, since those scripts have no
-    word spacing.
+    word spacing. *folded* is ``text.casefold()``, for a caller checking many
+    phrases against one text.
     """
-    pattern = _phrases_pattern((phrase.strip(),))
+    phrase = phrase.strip()
+    # A plain substring test first: the boundary lookbehind makes the regex try
+    # every position, and most phrases aren't in the text at all.
+    if not phrase or phrase.casefold() not in (text.casefold() if folded is None else folded):
+        return False
+    pattern = _phrases_pattern((phrase,))
     return bool(pattern and pattern.search(text))
 
 
@@ -123,7 +129,9 @@ def contains_any(text: str, phrases) -> bool:
     topic's candidates against its alert terms (~45,000 checks), which held the
     event loop for minutes on the e2-micro.
     """
-    pattern = _phrases_pattern(tuple(sorted({p.strip() for p in phrases if p and p.strip()})))
+    folded = text.casefold()
+    present = {p.strip() for p in phrases if p and p.strip() and p.strip().casefold() in folded}
+    pattern = _phrases_pattern(tuple(sorted(present)))
     return bool(pattern and pattern.search(text))
 
 
@@ -323,8 +331,10 @@ def score_article(
     semantic_bonus: float = 0.0,
     semantic_reason: str | None = None,
 ) -> tuple[float, list[str], bool]:
+    title = str(item.get("title", ""))
     text = f"{item.get('title', '')} {item.get('summary', '')}"
-    if any(contains(text, term) for term in [*excludes, *profile.get("exclude", [])]):
+    folded, folded_title = text.casefold(), title.casefold()
+    if any(contains(text, term, folded) for term in [*excludes, *profile.get("exclude", [])]):
         return -100, ["Excluded subject"], True
     score = 0.0
     reasons = []
@@ -341,8 +351,8 @@ def score_article(
     for term in profile.get("geography", []):
         weights[term] = max(float(weights.get(term, 0)), 2.0)
     for term, weight in weights.items():
-        if contains(text, term):
-            in_title = contains(str(item.get("title", "")), term)
+        if contains(text, term, folded):
+            in_title = contains(title, term, folded_title)
             score += float(weight) * (1 if in_title else 0.5)
             reasons.append(f"{'Matches' if in_title else 'Mentions'} {term}")
     if not weights and not open_topic:
