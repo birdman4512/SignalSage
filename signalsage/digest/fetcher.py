@@ -580,18 +580,24 @@ def _extract_web_content(html: str, max_chars: int) -> tuple[str, str]:
     return text[:max_chars], page_title
 
 
-def _extract_json_feed_items(raw: str, lookback_seconds: int | None = None) -> list[dict]:
+def _extract_json_feed_items(
+    raw: str | dict | list, lookback_seconds: int | None = None
+) -> list[dict]:
     """
     Extract discrete items from JSON feeds.
 
     Handles the CISA KEV format ({"vulnerabilities": [...]}) and generic
     arrays-of-objects that have title/name + description/summary fields.
+    *raw* is the feed's text, or the already parsed document.
     Returns a list of {title, link, summary, published_ts} dicts.
     """
-    try:
-        data = json.loads(raw)
-    except (ValueError, json.JSONDecodeError):
-        return []
+    if isinstance(raw, (dict, list)):
+        data = raw
+    else:
+        try:
+            data = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            return []
 
     cutoff = time.time() - lookback_seconds if lookback_seconds else None
 

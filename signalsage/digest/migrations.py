@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -91,6 +91,17 @@ MIGRATIONS: dict[int, str] = {
         CREATE TABLE IF NOT EXISTS theme_messages (
             theme TEXT NOT NULL, platform TEXT NOT NULL, message TEXT NOT NULL,
             PRIMARY KEY(theme, platform));
+    """,
+    # Lookups the primary keys don't cover: recent articles (collection,
+    # routing, themes, pruning), an article's topics and deliveries, and the
+    # outbox's due and recent messages (delivery retries every minute).
+    9: """
+        CREATE INDEX IF NOT EXISTS articles_collected ON articles(collected);
+        CREATE INDEX IF NOT EXISTS topic_articles_article ON topic_articles(article);
+        CREATE INDEX IF NOT EXISTS deliveries_article ON deliveries(article);
+        CREATE INDEX IF NOT EXISTS deliveries_outbox ON deliveries(outbox);
+        CREATE INDEX IF NOT EXISTS outbox_due ON outbox(state, next_attempt);
+        CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created);
     """,
 }
 

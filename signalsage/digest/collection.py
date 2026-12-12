@@ -95,6 +95,14 @@ async def collect_source(source: dict) -> tuple[list[dict], str | None]:
     return items, error
 
 
+def _json_feed_items(raw: str) -> list[dict]:
+    """Parse a JSON feed once and extract its items."""
+    data = json.loads(raw)
+    if not isinstance(data, (dict, list)):
+        raise ValueError("Invalid JSON feed")
+    return _extract_json_feed_items(data)
+
+
 async def _collect_source(source: dict) -> tuple[list[dict], str | None]:
     url = source["url"]
     validators = source.get("_validators")
@@ -124,12 +132,9 @@ async def _collect_source(source: dict) -> tuple[list[dict], str | None]:
             # Adapters parse whole feeds (RansomFeed is ~500 KB): off the loop.
             return await asyncio.to_thread(parser, raw, source), None
         if "json" in content_type or url.split("?")[0].endswith(".json"):
-            data = json.loads(raw)
-            if not isinstance(data, (dict, list)):
-                raise ValueError("Invalid JSON feed")
             # Large JSON feeds (CISA KEV has 1000+ entries, each HTML-stripped) are
-            # CPU-bound; keep them off the event loop.
-            return await asyncio.to_thread(_extract_json_feed_items, raw), None
+            # CPU-bound, parsing included; keep them off the event loop.
+            return await asyncio.to_thread(_json_feed_items, raw), None
         if (
             _is_feed_url(url, content_type)
             or "xml" in content_type

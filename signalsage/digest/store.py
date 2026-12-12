@@ -18,6 +18,13 @@ from .ranking import (
     source_feedback_key,
 )
 
+# Bulk scans read every column but the cached article text (up to 24 KB a
+# story), which only the few stories a run posts need.
+_SCAN_COLUMNS = (
+    "a.id, a.identity, a.version, a.data, a.collected, a.body_kind, a.enrichment, "
+    "a.cached_summary, a.summary_key, (a.body IS NOT NULL AND a.body != '') AS has_body"
+)
+
 
 class ArticleStore:
     def __init__(self, data_dir: str):
@@ -188,7 +195,8 @@ class ArticleStore:
         cutoff = time.time() - max_age_days * 86400 if max_age_days else 0.0
         with self.connect() as db:
             rows = db.execute(
-                """SELECT a.*, t.routed, t.state AS topic_state, t.profile AS topic_profile
+                f"""SELECT {_SCAN_COLUMNS}, t.routed, t.state AS topic_state,
+                t.profile AS topic_profile
                 FROM articles a JOIN topic_articles t ON t.article=a.id
                 WHERE t.topic=? AND a.collected>=?
                 AND (t.state!='rejected' OR t.profile!=? OR t.profile IS NULL)
@@ -208,8 +216,16 @@ class ArticleStore:
     @staticmethod
     def _article(row) -> dict:
         data = json.loads(row["data"])
+        keys = row.keys()
+        if "body" in keys:
+            body = row["body"]
+        else:
+            # A scan leaves the text out; prepare() loads it for the few it posts.
+            body = None
+            if row["has_body"]:
+                data["_body_stored"] = True
         data.update(
-            body=row["body"],
+            body=body,
             body_kind=row["body_kind"],
             enrichment=json.loads(row["enrichment"] or "[]"),
             cached_summary=row["cached_summary"],
@@ -227,7 +243,7 @@ class ArticleStore:
         """
         with self.connect() as db:
             rows = db.execute(
-                """SELECT a.*, (SELECT group_concat(t.topic, char(31)) FROM topic_articles t
+                f"""SELECT {_SCAN_COLUMNS}, (SELECT group_concat(t.topic, char(31)) FROM topic_articles t
                     WHERE t.article=a.id) AS linked
                 FROM articles a WHERE a.collected>=?
                 AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.article=a.id)
@@ -296,24 +312,36 @@ class ArticleStore:
         *state* the decision stays open (routing will look at it again).
         *detail* records what shadow stages would have done, alongside it.
         """
+        with self.connect() as db:
+            return self._route(db, article, topics, state, detail)
+
+    @staticmethod
+    def _route(db, article: str, topics, state: str | None, detail: dict | None) -> int:
+        added = 0
+        for topic, reason in topics:
+            cur = db.execute(
+                "INSERT OR IGNORE INTO topic_articles(topic,article,routed) VALUES(?,?,?)",
+                (topic, article, reason[:200]),
+            )
+            added += cur.rowcount
+        if state is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO routes(article,state,topics,decided) VALUES(?,?,?,?)",
+                (
+                    article,
+                    state,
+                    json.dumps({"routed": topics, **(detail or {})}),
+                    time.time(),
+                ),
+            )
+        return added
+
+    def route_many(self, entries: list[tuple]) -> int:
+        """:meth:`route` for many (article, topics, state, detail), in one transaction."""
         added = 0
         with self.connect() as db:
-            for topic, reason in topics:
-                cur = db.execute(
-                    "INSERT OR IGNORE INTO topic_articles(topic,article,routed) VALUES(?,?,?)",
-                    (topic, article, reason[:200]),
-                )
-                added += cur.rowcount
-            if state is not None:
-                db.execute(
-                    "INSERT OR REPLACE INTO routes(article,state,topics,decided) VALUES(?,?,?,?)",
-                    (
-                        article,
-                        state,
-                        json.dumps({"routed": topics, **(detail or {})}),
-                        time.time(),
-                    ),
-                )
+            for article, topics, state, detail in entries:
+                added += self._route(db, article, topics, state, detail)
         return added
 
     def decision(
@@ -324,6 +352,27 @@ class ArticleStore:
                 "UPDATE topic_articles SET state=?,profile=?,score=?,reason=? WHERE topic=? AND article=?",
                 (state, profile, score, json.dumps(reasons), topic, article),
             )
+
+    def decisions(self, topic: str, profile: str, state: str, entries: list[tuple]):
+        """:meth:`decision` for many (article, score, reasons), in one transaction."""
+        with self.connect() as db:
+            db.executemany(
+                "UPDATE topic_articles SET state=?,profile=?,score=?,reason=? WHERE topic=? AND article=?",
+                [
+                    (state, profile, score, json.dumps(reasons), topic, article)
+                    for article, score, reasons in entries
+                ],
+            )
+
+    def content(self, article: str) -> tuple[str | None, str | None, list[dict]]:
+        """A story's cached text, its kind and enrichment (see :meth:`cache_content`)."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT body, body_kind, enrichment FROM articles WHERE id=?", (article,)
+            ).fetchone()
+        if row is None:
+            return None, None, []
+        return row[0], row[1], json.loads(row[2] or "[]")
 
     def cache_content(self, article: str, body: str, kind: str, enrichment: list[dict]):
         with self.connect() as db:
@@ -832,7 +881,7 @@ class ArticleStore:
         marks = ",".join("?" * len(topics))
         with self.connect() as db:
             rows = db.execute(
-                f"""SELECT a.* FROM articles a WHERE a.collected>=?
+                f"""SELECT {_SCAN_COLUMNS} FROM articles a WHERE a.collected>=?
                 AND EXISTS (SELECT 1 FROM topic_articles t WHERE t.article=a.id
                     AND t.topic IN ({marks}) AND t.state!='rejected')
                 AND NOT EXISTS (SELECT 1 FROM articles newer

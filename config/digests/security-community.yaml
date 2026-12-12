@@ -2,7 +2,7 @@
 name: "Security Community"
 description: "Security practitioner discussion: incident response, offensive and defensive techniques, tools and research write-ups."
 tags: [community, seccomm]      # !digest community
-schedule: "0 8,10,12,14,16 * * *"     # every two hours, 8am-4pm (Sat skips 8am, Sun quiet)
+schedule: "20 8,10,12,14,16 * * *"     # every two hours from 8:20, 5 min apart from the other two-hourly topics (Sat skips 8am, Sun quiet)
 top_stories_count: 3
 headline_count: 3
 keywords: ["cve", "exploit", "incident", "apt"]

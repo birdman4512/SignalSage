@@ -68,8 +68,9 @@ deploy/autodeploy.sh          cron pull-deploy gated on CI
 - **Feedback bonus** (`semantic_feedback_bonus`) ramps from 0.84 to 0.92 similarity to liked stories (top-3 mean); below that it adds nothing, since most story pairs score 0.72+.
 - **Delivery**: one combined message per topic per destination is persisted in the outbox before sending and acknowledged per message; delivery is at-least-once.
 - A source failing for `source_retry_hours` (6) straight (`sources.failing_since`, cleared by one success) is tried once per that window (`store.source_backoff`); skipped sources keep their checkpoint. Collection uses conditional GET (`sources.etag`/`last_modified`); a shared httpx client comes from `fetcher.set_http_client`. Page extraction drops boilerplate blocks (`_BOILERPLATE_RE`) except those that hold the content (`_holds_content`: article/main, or 3+ long paragraphs).
-- `store.prune` deletes articles past `retention_days` unless pending for a topic, in the outbox, or voted on. Superseded versions go after 2 days. Call budgets persist in `kv_state`.
+- `store.prune` (at most every 6 h, `scheduler.PRUNE_INTERVAL_SECONDS`) deletes articles past `retention_days` unless pending for a topic, in the outbox, or voted on. Superseded versions go after 2 days. Call budgets persist in `kv_state`.
 - Replies to tracked digest posts are answered by `summarizer.answer_followup` from that post's articles (`store.message_articles_for_post`).
+- Bulk scans (`candidates`, `route_candidates`, `theme_pool`) leave out the cached article text (`_SCAN_COLUMNS`); `prepare` loads it (`store.content`) for the stories a run posts. The urgent pass loads the urgent channel's reservations and the feedback once (`DigestPipeline._shared`), queries only `urgent.max_age_hours` of candidates and runs `alert` first (`stages.urgent_stages`).
 - Store methods are called by name through `store.acall("method", ...)` (thread offload), so static dead-code tools report them as unused. They aren't.
 - Keywords in topic YAML seed `data/watch_keywords.json` **once**; afterwards `!digest keywords ...` edits the runtime store. Editing YAML keywords on a running install has no effect.
 

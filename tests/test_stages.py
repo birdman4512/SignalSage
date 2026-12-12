@@ -440,3 +440,15 @@ def test_stage_options_and_source_kinds_are_validated():
     ):
         with pytest.raises(ConfigError, match=match):
             validate_digests({"topics": [{**LEAKS, **bad}]})
+
+
+def test_urgent_stages_check_alert_terms_first():
+    assert stages.urgent_stages(list(stages.DEFAULT_STAGES)) == [
+        "alert",
+        "dedupe",
+        "filter",
+        "score",
+        "cluster",
+        "select",
+    ]
+    assert stages.urgent_stages(["score", "select", "summarize", "enqueue"]) == ["score", "select"]

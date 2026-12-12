@@ -113,6 +113,19 @@ class Run:
         )
         self.metrics["rejected"] += 1
 
+    async def reject_many(self, rejected: list[tuple[dict, float, list[str]]]) -> None:
+        """:meth:`reject` for many stories, written in one transaction."""
+        if not rejected:
+            return
+        await self.store.acall(
+            "decisions",
+            self.topic["name"],
+            self.profile_key,
+            "rejected",
+            [(article["id"], score, reasons) for article, score, reasons in rejected],
+        )
+        self.metrics["rejected"] += len(rejected)
+
 
 Stage = Callable[[Run], Awaitable[None]]
 STAGES: dict[str, Stage] = {}
@@ -216,13 +229,14 @@ async def filter_facts(run: Run) -> None:
     criteria = run.topic.get("filter")
     if not criteria:
         return
-    keep = []
+    keep, rejected = [], []
     for article in run.candidates:
         if facts_match(article, criteria):
             keep.append(article)
         else:
             run.metrics["filtered"] = run.metrics.get("filtered", 0) + 1
-            await run.reject(article, 0, ["Outside the topic filter"])
+            rejected.append((article, 0.0, ["Outside the topic filter"]))
+    await run.reject_many(rejected)
     run.candidates = keep
 
 
@@ -230,13 +244,14 @@ async def filter_facts(run: Run) -> None:
 async def score(run: Run) -> None:
     # Every candidate x every profile term: CPU work, kept off the event loop.
     scored = await asyncio.to_thread(_score_all, run)
-    keep = []
+    keep, rejected = [], []
     for article, value, reasons, veto in scored:
         if veto or value <= 0:
-            await run.reject(article, value, reasons)
+            rejected.append((article, value, reasons))
             continue
         article.update(relevance_score=value, reasons=reasons)
         keep.append(article)
+    await run.reject_many(rejected)
     run.candidates = keep
 
 
@@ -306,6 +321,17 @@ async def alert(run: Run) -> None:
         return
     # Thousands of candidates x regexes: CPU work, kept off the event loop.
     run.candidates = await asyncio.to_thread(_alert_matches, run, terms or [], minimum)
+
+
+def urgent_stages(stages: list[str]) -> list[str]:
+    """The stages an urgent pass runs before ``summarize``, ``alert`` first.
+
+    The alert check keeps a few stories in a hundred and only reads their
+    text; dedupe and scoring then see just those. Each is a filter, so the
+    order doesn't change which stories remain.
+    """
+    before = stages[: stages.index("summarize")]
+    return [n for n in before if n == "alert"] + [n for n in before if n != "alert"]
 
 
 def urgent_fresh(run: Run) -> list[dict]:

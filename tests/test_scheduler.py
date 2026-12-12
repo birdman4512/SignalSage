@@ -210,3 +210,24 @@ async def test_quiet_hours_flush_only_delivers_always_deliver_topics(tmp_path):
     pipeline.store.acall = acall
     await pipeline.flush(allowed=lambda: False)
     assert sent == ["Weather"]
+
+
+async def test_prune_runs_at_most_every_six_hours(tmp_path):
+    scheduler = make_scheduler(tmp_path)
+    scheduler.pipeline.collect = AsyncMock(return_value=0)
+    scheduler.summarizer = None
+    calls = []
+    original = scheduler.store.acall
+
+    async def acall(method, *args, **kwargs):
+        if method == "prune":
+            calls.append(method)
+        return await original(method, *args, **kwargs)
+
+    scheduler.store.acall = acall
+    await scheduler._collect_all()
+    await scheduler._collect_all()
+    assert len(calls) == 1
+    scheduler._pruned -= 6 * 3600
+    await scheduler._collect_all()
+    assert len(calls) == 2

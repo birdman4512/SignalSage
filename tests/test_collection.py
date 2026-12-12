@@ -242,3 +242,14 @@ def test_invalid_link_pattern_is_rejected():
     topic = {"name": "T", "sources": [{"url": "https://x.test/", "link_pattern": "("}]}
     with pytest.raises(ConfigError, match="link_pattern"):
         validate_digests({"topics": [topic]})
+
+
+def test_json_feed_parsed_once_rejects_non_documents():
+    from signalsage.digest.collection import _json_feed_items
+
+    items = _json_feed_items(
+        json.dumps({"vulnerabilities": [{"cveID": "CVE-2026-1", "vulnerabilityName": "Bug"}]})
+    )
+    assert items and items[0]["link"].endswith("CVE-2026-1")
+    with pytest.raises(ValueError):
+        _json_feed_items("42")

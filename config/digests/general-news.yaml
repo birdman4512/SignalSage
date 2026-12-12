@@ -2,7 +2,7 @@
 name: "General News"
 description: "Major Australian news: national events, politics, emergencies and breaking stories in Australia."
 tags: [news, aus, australia]    # !digest news
-schedule: "0 8,10,12,14,16 * * *"     # every two hours, 8am-4pm (Sat skips 8am, Sun quiet)
+schedule: "15 8,10,12,14,16 * * *"     # every two hours from 8:15, 5 min apart from the other two-hourly topics (Sat skips 8am, Sun quiet)
 top_stories_count: 3
 headline_count: 3
 keywords: ["australia", "breaking", "emergency"]

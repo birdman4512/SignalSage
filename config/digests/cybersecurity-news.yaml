@@ -2,7 +2,7 @@
 name: "Cybersecurity News"
 description: "Cybersecurity news: breaches, cyberattacks, ransomware, zero-days, threat actors and security policy."
 tags: [cybernews, secnews]      # !digest cybernews
-schedule: "0 8,10,12,14,16 * * *"     # every two hours, 8am-4pm (Sat skips 8am, Sun quiet)
+schedule: "0 8,10,12,14,16 * * *"     # every two hours from 8:00, 5 min apart from the other two-hourly topics (Sat skips 8am, Sun quiet)
 top_stories_count: 3
 headline_count: 3
 keywords: ["zero-day", "breach", "apt", "cve", "exploit"]
