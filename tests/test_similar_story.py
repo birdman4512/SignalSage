@@ -52,3 +52,21 @@ def test_embedding_match_with_shared_headline_merges():
         vec,
         vec,
     )
+
+
+def test_contains_any_matches_like_contains():
+    from signalsage.digest.ranking import contains, contains_any
+
+    terms = ["exploit", "zero-day", "apt", "llm", "零日", "out-of-band"]
+    for text in [
+        "Hackers exploited a flaw",
+        "An adaptation of the plan",
+        "New LLMs released",
+        "零日漏洞 found",
+        "Microsoft ships out-of-band patch",
+        "A zero-days market",
+        "Nothing relevant here",
+    ]:
+        assert contains_any(text, terms) == any(contains(text, t) for t in terms), text
+    assert not contains_any("anything", [])
+    assert not contains_any("anything", ["", "  "])
