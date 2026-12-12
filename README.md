@@ -1,6 +1,6 @@
 # SignalSage
 
-A self-hosted Slack and Discord bot for **automatic IOC enrichment** and **personalized news digests**, summarized with Google's free Gemini API. It fits on a 1 GB VM.
+A self-hosted Slack and Discord bot for **automatic IOC enrichment** and **personalized news digests**, summarized with Google's free Gemini API. It fits on a 1 GB VM, so it can run at no cost on Google Cloud's free e2-micro: see [Run it for free](#run-it-for-free-google-cloud--gemini).
 
 ## IOC checks
 
@@ -23,6 +23,11 @@ Collect feeds every 15 minutes, including overnight
   → enrich explicit CVEs using the IOC providers
   → summarize the selected articles (one batched call), validating each
   → persist exact outgoing messages, deliver on schedule, retry failures
+
+Every 30 minutes, per themed channel:
+  → spot stories many outlets suddenly cover at once (no model call)
+  → group them into developing stories (one Gemini call)
+  → post each new theme once; add later coverage to its thread
 ```
 
 Each run posts **one message** per topic: numbered stories with a headline link, source and a short summary, then an *Also* list of the next `headline_count` (default 5) confident matches as headline-only links (no model cost). A story shown only as a headline link isn't used up: a later run can still give it a full summary, but it's never a headline link twice. It competes with the new stories like any other, so the older it gets the less likely it is to win, and if it does its summary is marked _🕒 earlier headline_. A story posted a day or more after it appeared is marked _🕒 N days old_. Stories that miss a run stay candidates for later runs, for up to `max_article_age_days` (8): ranking subtracts `age_penalty_per_day` (0.5) per day of age, so a leftover still competes but fresh news wins a close call, and one the model already judged relevant isn't judged again. The busy news topics post every two hours through the working day, 3 stories and 3 headline links each. Set `post_mode: individual` (globally under `digest`, or per topic) to post each story as its own message instead, with the *Also* list on the last one; the default is `combined`. React with a story's number (1️⃣–🔟) to rate it useful; that adjusts source rankings. Slack needs the `reactions:read`/`reactions:write` scopes and `reaction_added`/`reaction_removed` events; Discord needs Add Reactions. `SEED_VOTE_REACTIONS=false` stops the bot pre-adding the number reactions.
@@ -43,6 +48,50 @@ docker compose logs -f
 ```
 
 Without `GEMINI_API_KEY` the bot still enriches IOCs, collects feeds, and posts alerts that can be built from source facts. `digest.gemini_fallback_models` lists models to try when the primary model's daily quota runs out; a model that hits its quota is skipped for 15 minutes. Gemini calls are batched (8 articles per call) and spaced `gemini_min_interval` seconds apart (default 6) to stay inside the free tier's per-minute and per-day quotas. Free-tier quotas change often, and Google may use free-tier prompts to improve its products. For unattended hosting see [deploy/README.md](deploy/README.md).
+
+## Run it for free (Google Cloud + Gemini)
+
+The whole bot runs at no cost on two free Google offerings:
+
+| | What's free | Limits that matter here |
+|---|---|---|
+| **Compute Engine e2-micro** (Google's counterpart to an AWS EC2 micro instance) | One e2-micro VM, all month, in `us-west1`, `us-central1` or `us-east1`; 30 GB standard disk | 1 GB RAM (enough, with swap), 1 GB/month outbound data (outbound to China and Australia isn't covered, but the bot's outbound traffic is only small requests and Slack posts) |
+| **Gemini API free tier** | Summaries, relevance checks, themes, podcast transcription, embeddings | Requests per minute and per day, per model; they change often. The bot batches and spaces its calls to fit |
+
+Google's free tier needs a billing account on the VM's project, but charges nothing within the limits ([free tier terms](https://docs.cloud.google.com/free/docs/free-cloud-features)). The Gemini key is different: it must come from a project **without** billing, or it is on the paid tier (calls fail with `402 ... prepayment credits are depleted`).
+
+1. **Slack app.** Create it and collect the tokens: [docs/setup.md](docs/setup.md#2-slack-setup).
+2. **Gemini key.** Open [aistudio.google.com/apikey](https://aistudio.google.com/apikey), choose *Create API key in new project*, and leave that project without billing. Limits apply per project ([rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)); AI Studio shows your current quota.
+3. **The VM.** In a Google Cloud project with billing enabled, set a budget alert (e.g. $1), open Cloud Shell and run:
+
+   ```sh
+   gcloud compute instances create signalsage --zone=us-central1-a \
+     --machine-type=e2-micro --image-family=debian-12 --image-project=debian-cloud \
+     --boot-disk-size=30GB --boot-disk-type=pd-standard   # "balanced" disks are billed
+   gcloud compute ssh signalsage --zone=us-central1-a
+   ```
+
+4. **On the VM:** add swap (the image build needs it), install Docker, and start the bot.
+
+   ```sh
+   sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+   sudo mkswap /swapfile && sudo swapon /swapfile
+   echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+   sudo apt-get update && sudo apt-get install -y git curl
+   curl -fsSL https://get.docker.com | sudo sh
+   sudo git clone https://github.com/birdman4512/SignalSage.git /opt/SignalSage
+   cd /opt/SignalSage
+   sudo cp .env.example .env && sudo chmod 600 .env
+   sudo nano .env          # Slack tokens, GEMINI_API_KEY, any intel keys
+   sudo mkdir -p data && sudo chown -R 10001:10001 data
+   sudo docker compose up -d --build
+   sudo docker compose logs -f
+   ```
+
+5. **Make it yours** without touching tracked files: your interests in `config/config.local.yaml`, private topics in `config/digests/*.local.yaml` (see [Personalize](#personalize)).
+6. **Optional: auto-deploy.** A cron job pulls `main` and redeploys once CI passes ([deploy/README.md](deploy/README.md#auto-deploy)).
+
+The VM needs no inbound ports: Slack connects over Socket Mode. Some sites block cloud IP ranges (cyber.gov.au does), so a few feeds that work from home fail from the VM; `!digest sources` lists them.
 
 ## Personalize
 
@@ -78,6 +127,7 @@ YAML keywords seed the persistent keyword store once; later edits use commands:
 !digest useful news 2           rate story 2 of the topic's latest post (or: less)
 !digest sources                 failing sources and sources with no new items in 14+ days
 !digest routing 7               routing decisions over N days, embedding vs AI agreement
+!digest themes                  look for developing stories now
 !osint ip 8.8.8.8
 !osint domain example.com
 !osint email user@example.com
@@ -121,6 +171,28 @@ Watch those for a few days (`docker compose logs | grep Routing`), adjust the ma
 `digest.urgent` routes urgent stories from **every** topic to one channel (default `#general`) as soon as they're collected, while the rest wait for their digests. A story qualifies if it's from the last `max_age_hours` (12; by publish time, or when first collected if the feed gives none), so a day-old story is never urgent, passes its topic's relevance selection, and contains an alert keyword: the global `digest.urgent.alert_keywords` plus the topic's own `alert_keywords` (e.g. Solar & Propagation adds severe geomagnetic storms and X-class flares). A topic can also set `alert_min_affected`: a story stating at least that many affected people or records qualifies too ("1.2 million customers", "5m users", "273,905,108 breached accounts"; money doesn't count). Qualifying stories compete across topics before the urgent cap is spent. Digests skip stories already queued for the urgent channel. `max_per_day` (default 10, rolling 24 hours) caps the volume; beyond it, stories wait for their digest. A topic opts out with `urgent: false`. Quiet hours apply.
 
 For a separate alert topic with its own feeds and poll interval, set `watch_mode: true` and `alert_keywords`; quiet hours apply unless `ignore_active_hours: true` (SEQ Weather Alerts posts around the clock). See [the topic template](config/digests/template.yaml.example).
+
+### Developing stories (themes)
+
+When many outlets cover one story at once (a wave of cyber-attacks, a zero-day under exploitation, a big product launch), topic digests would post it again and again from different outlets. A **theme** posts it once instead, in each channel listed in `digest.themes.channels` (`#news` by default):
+
+```text
+🧵  Wave of cyber-attacks hits Australian businesses and agencies
+Developing story · 87 reports from 62 outlets · since Wed 11:20
+A wave of cyber-attacks has hit Australian businesses, government agencies and retailers…
+• Bunnings hit by cyber attack, 70,000 customers affected · RNZ
+• Australia Post discloses cyber attack, employee and customer data compromised · Cyber Daily
+…
++79 more reports · New coverage is added in this thread
+```
+
+How it works ([themes.py](signalsage/digest/themes.py)):
+
+1. **Spot.** Every `interval_minutes` (30), and just before a digest for that channel, headline words and word pairs from the channel's topics over the last `window_hours` (36) are compared with the `baseline_days` (14) before. A term *bursts* when far more outlets use it than usual. "Bunnings" bursts during an attack on Bunnings; "Microsoft" on a normal day doesn't. Stories carrying bursting terms are shortlisted, taking turns between events so a huge one can't crowd out the rest. This step makes no model calls.
+2. **Group.** One Gemini call sorts the shortlist into the channel's active themes or new ones. A new theme needs `min_stories` (4) stories from `min_outlets` (3) different outlets, and at most `max_new_per_day` (6) start in a day. The model only names themes and picks story numbers: links, headlines and outlets come from the stored articles.
+3. **Post.** A new theme gets a 2–3 sentence overview written from up to six outlets' full text. Like story summaries, it must quote its sources verbatim or it's dropped, and the theme posts with its links alone. Later coverage is added as a reply in the theme's thread, at most every `update_minutes` (120), with a *What's new* summary once `update_summary_min` (4) new reports have come in. The parent's counts update. A theme closes after `active_hours` (48) without new coverage.
+
+A story in a theme belongs to its thread: the channel's topic digests don't post it separately. Ask a question in a theme's thread (mention the bot) and Gemini answers from its coverage. `!digest themes` runs a pass now. Set `channels: []` to turn themes off.
 
 ## Breaches and ransomware leak sites
 

@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -73,6 +73,25 @@ MIGRATIONS: dict[int, str] = {
     # sources.failing_since: when a source's current run of failures began
     # (added below), so a source that keeps failing is retried less often.
     7: "",
+    # Themes (signalsage.digest.themes): a developing story many outlets cover,
+    # posted once per destination with later coverage added in its thread.
+    # theme_stories reserves a story for its theme in that destination, so
+    # topic digests don't post it on its own; posted is when it was shown.
+    8: """
+        CREATE TABLE IF NOT EXISTS themes (
+            id TEXT PRIMARY KEY, destination TEXT NOT NULL, name TEXT NOT NULL,
+            overview TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+            posted REAL, card TEXT);
+        CREATE INDEX IF NOT EXISTS themes_destination ON themes(destination, updated);
+        CREATE TABLE IF NOT EXISTS theme_stories (
+            destination TEXT NOT NULL, identity TEXT NOT NULL, article TEXT NOT NULL,
+            theme TEXT NOT NULL, added REAL NOT NULL, posted REAL,
+            PRIMARY KEY(destination, identity));
+        CREATE INDEX IF NOT EXISTS theme_stories_theme ON theme_stories(theme);
+        CREATE TABLE IF NOT EXISTS theme_messages (
+            theme TEXT NOT NULL, platform TEXT NOT NULL, message TEXT NOT NULL,
+            PRIMARY KEY(theme, platform));
+    """,
 }
 
 

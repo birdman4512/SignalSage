@@ -27,6 +27,7 @@ HELP_TEXT = """\
 • `!digest status` — show article, pending delivery, feedback and source-error counts
 • `!digest sources` — show failing and stale (14+ day) feeds
 • `!digest routing [days]` — show routing & shadow-stage stats for tuning
+• `!digest themes` — look for developing stories now (posts new themes, updates threads)
 • `!digest useful|less <topic> <N>` — rate story #N from a topic's latest post
 • `!digest feedback <article-id> useful|less` — save feedback by article ID
 • `!digest help` — show this reference
@@ -252,6 +253,15 @@ async def handle_digest_command(
                 )
                 lines.append(f"• [{item['topic']}] {item['url']} (last new: {when})")
         await reply("\n".join(lines))
+    elif args and args[0] == "themes":
+        if not hasattr(scheduler, "run_themes_now"):
+            await reply("Themes aren't available.")
+            return
+        await reply("🧵 Looking for developing stories...")
+        if await scheduler.run_themes_now():
+            await reply("🧵 Theme pass done: new themes and thread updates are posted.")
+        else:
+            await reply("No channel has themes turned on (`digest.themes.channels`).")
     elif args and args[0] == "routing":
         days = 7
         if len(args) >= 2:

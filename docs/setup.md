@@ -146,6 +146,7 @@ Both Slack and Discord use the `!` prefix. On Slack you can also mention the bot
 | `!digest <tag>` | Run topics matching a tag (e.g. `!digest cyber`, `!digest vuln`) |
 | `!digest <name>` | Run a topic by partial name match (case-insensitive) |
 | `!digest top <N>` | Override stories per digest this session (1–20, default 5) |
+| `!digest themes` | Look for developing stories now: post new themes, add coverage to their threads |
 | `!digest help` | Show the command reference |
 
 ### OSINT commands
