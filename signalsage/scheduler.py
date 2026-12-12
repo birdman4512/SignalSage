@@ -20,6 +20,8 @@ from signalsage.digest.store import ArticleStore
 from signalsage.digest.themes import theme_settings
 from signalsage.digest.watch import WatchKeywords
 
+PRUNE_INTERVAL_SECONDS = 6 * 3600
+
 logger = logging.getLogger(__name__)
 
 
@@ -171,6 +173,7 @@ class DigestScheduler:
         self._shared_topic = {"name": SHARED_TOPIC, "sources": unpinned} if unpinned else None
         # Theme passes: when each channel last ran (monotonic seconds).
         self._theme_last: dict[str, float] = {}
+        self._pruned: float | None = None  # monotonic time of the last prune
         if self._topics:
             interval = max(1, int((pipeline_settings or {}).get("collection_minutes", 15)))
             self._scheduler.add_job(
@@ -209,7 +212,10 @@ class DigestScheduler:
                 await self.pipeline.route(self._topics)
             except Exception:
                 logger.exception("Routing failed; stories stay with their own topics")
-        await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
+        # Pruning scans most tables; a few hours' extra history costs nothing.
+        if self._pruned is None or time.monotonic() - self._pruned >= PRUNE_INTERVAL_SECONDS:
+            await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
+            self._pruned = time.monotonic()
         await self._urgent_pass()
         await self._theme_pass()
 

@@ -215,7 +215,7 @@ class _StoryKey(NamedTuple):
     numbers: frozenset[str]
     headline: frozenset[str]
     title_words: frozenset[str]
-    summary_words: frozenset[str]
+    summary: str  # its words are only needed for near-identical headlines
 
 
 @functools.lru_cache(maxsize=32768)
@@ -238,8 +238,13 @@ def _story_key(link: str, title: str, summary: str) -> _StoryKey:
         numbers=frozenset(re.findall(r"\d+", title)),
         headline=_headline_words(title),
         title_words=frozenset(re.findall(r"\w+", title)),
-        summary_words=frozenset(re.findall(r"\w+", summary.lower())),
+        summary=summary,
     )
+
+
+@functools.lru_cache(maxsize=1024)
+def _summary_words(summary: str) -> frozenset[str]:
+    return frozenset(re.findall(r"\w+", summary.lower()))
 
 
 def _key(item: dict) -> _StoryKey:
@@ -289,7 +294,7 @@ def similar_story(
         return True
     return (
         _jaccard(key_a.title_words, key_b.title_words) >= 0.8
-        and _jaccard(key_a.summary_words, key_b.summary_words) >= 0.7
+        and _jaccard(_summary_words(key_a.summary), _summary_words(key_b.summary)) >= 0.7
     )
 
 

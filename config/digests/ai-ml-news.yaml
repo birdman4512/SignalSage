@@ -2,7 +2,7 @@
 name: "AI & ML News"
 description: "Artificial intelligence and machine learning: model releases, AI research, AI products and AI policy."
 tags: [ai, ml, llm]             # !digest ai
-schedule: "0 8,10,12,14,16 * * *"     # every two hours, 8am-4pm (Sat skips 8am, Sun quiet)
+schedule: "10 8,10,12,14,16 * * *"     # every two hours from 8:10, 5 min apart from the other two-hourly topics (Sat skips 8am, Sun quiet)
 top_stories_count: 3
 headline_count: 3
 keywords: ["gpt", "claude", "gemini", "llm", "model release"]

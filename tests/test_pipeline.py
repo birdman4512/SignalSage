@@ -1004,3 +1004,15 @@ async def test_story_posted_days_after_it_appeared_says_how_old(tmp_path):
     ingest(pipeline, {**ARTICLE, "published_ts": time.time() - 2.5 * 86400})
     await pipeline.publish(TOPIC, 5)
     assert dest.messages[0][1]["items"][0]["earlier"] == "2 days old"
+
+
+async def test_scans_leave_out_stored_text_and_prepare_loads_it(tmp_path):
+    pipeline, _ = make_pipeline(tmp_path)
+    ingest(pipeline)
+    [article] = pipeline.store.candidates(TOPIC["name"], "profile")
+    pipeline.store.cache_content(article["id"], "Full article text.", "article", [])
+    [scanned] = pipeline.store.candidates(TOPIC["name"], "profile")
+    assert scanned["body"] is None and scanned["_body_stored"]
+    prepared = await pipeline.prepare(scanned)
+    assert prepared["body"] == "Full article text." and prepared["body_kind"] == "article"
+    assert "_body_stored" not in prepared

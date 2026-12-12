@@ -38,6 +38,8 @@ from .stages import (
     rank_key,
     topic_stages,
     urgent_fresh,
+    urgent_max_age_seconds,
+    urgent_stages,
 )
 from .store import ArticleStore
 from .transcripts import fetch_transcript, select_passages, transcript_url
@@ -73,6 +75,9 @@ class DigestPipeline:
         self.always_deliver: set[str] = set()
         self._collection_lock = asyncio.Lock()
         self._publish_lock = asyncio.Lock()
+        # Within one urgent pass, every topic's run shares the urgent channel's
+        # reservations and the feedback; None outside a pass.
+        self._pass_cache: dict | None = None
         self._delivery_lock = asyncio.Lock()
         self._fetch_limit = asyncio.Semaphore(4)
         self._source_cache: dict = {}
@@ -230,6 +235,10 @@ class DigestPipeline:
         ``enrich_cves`` is on). A story with source ``facts`` is never fetched:
         its stored summary is all of its text.
         """
+        if article.pop("_body_stored", False) and not article.get("body"):
+            body, kind, stored = await self.store.acall("content", article["id"])
+            if body:
+                article.update(body=body, body_kind=kind, enrichment=stored)
         if article.get("body"):
             return article
         budget = int(self.settings.get("article_chars", 6000))
@@ -442,27 +451,29 @@ class DigestPipeline:
 
             ranked: list[tuple[tuple[float, float], dict, Run]] = []
             now = time.time()
-            for topic, terms in topics:
-                stages = topic_stages(topic)
-                if "summarize" not in stages or "enqueue" not in stages:
-                    continue
-                try:
-                    run = await self._start_run(topic, limit, None, None, True, terms, channel)
-                    if run is None:
+            self._pass_cache = {}
+            try:
+                for topic, terms in topics:
+                    stages = topic_stages(topic)
+                    if "summarize" not in stages or "enqueue" not in stages:
                         continue
-                    run.defer_preparation = True
-                    # Only new stories can be urgent: dropping the rest first
-                    # spares dedupe and scoring most of an 8-day candidate pool.
-                    run.candidates = urgent_fresh(run)
-                    for name in stages[: stages.index("summarize")]:
-                        await STAGES[name](run)
-                except Exception:
-                    # One broken topic mustn't stop the others' urgent stories.
-                    logger.exception("Urgent check failed for %s", topic["name"])
-                    continue
-                rank = rank_key(run, now)
-                ranked.extend((rank(article), article, run) for article in run.selected)
-                run.selected = []
+                    try:
+                        run = await self._start_run(topic, limit, None, None, True, terms, channel)
+                        if run is None:
+                            continue
+                        run.defer_preparation = True
+                        run.candidates = urgent_fresh(run)
+                        for name in urgent_stages(stages):
+                            await STAGES[name](run)
+                    except Exception:
+                        # One broken topic mustn't stop the others' urgent stories.
+                        logger.exception("Urgent check failed for %s", topic["name"])
+                        continue
+                    rank = rank_key(run, now)
+                    ranked.extend((rank(article), article, run) for article in run.selected)
+                    run.selected = []
+            finally:
+                self._pass_cache = None
 
             chosen: list[tuple[dict, Run]] = []
             for _, article, run in sorted(ranked, key=lambda entry: entry[0], reverse=True):
@@ -742,6 +753,15 @@ class DigestPipeline:
             body["payloads"] = owner.digest_payloads(THEMES_TOPIC, body["summary"], meta)
         return body
 
+    async def _shared(self, method: str, *args, **kwargs):
+        """``store.acall``, loaded once per urgent pass (see ``_pass_cache``)."""
+        if self._pass_cache is None:
+            return await self.store.acall(method, *args, **kwargs)
+        key = (method, args, tuple(sorted(kwargs.items())))
+        if key not in self._pass_cache:
+            self._pass_cache[key] = await self.store.acall(method, *args, **kwargs)
+        return self._pass_cache[key]
+
     async def _start_run(
         self,
         topic,
@@ -783,7 +803,7 @@ class DigestPipeline:
         elif not urgent and route.get("channel"):
             for dest, _, _ in self.destinations({"digest_channel": route["channel"]}):
                 if dest not in own:
-                    urgent_seen.append(await self.store.acall("reservations", dest, repost_hours))
+                    urgent_seen.append(await self._shared("reservations", dest, repost_hours))
         include, exclude = self.keywords.get(topic["name"])
         sources_by_url = {
             **self.source_config,
@@ -794,28 +814,29 @@ class DigestPipeline:
         if topic.get("filter"):
             key_parts.append(topic["filter"])  # a new filter reconsiders rejections
         profile_key = fingerprint(key_parts)
+        max_age_days = float(self.settings.get("max_article_age_days", 8))
+        if urgent_route:
+            # Only new stories can be urgent (see stages.urgent_fresh).
+            max_age_days = min(max_age_days, urgent_max_age_seconds(self.settings) / 86400)
         candidates = await self.store.acall(
-            "candidates",
-            topic["name"],
-            profile_key,
-            max_age_days=float(self.settings.get("max_article_age_days", 8)),
+            "candidates", topic["name"], profile_key, max_age_days=max_age_days
         )
         # Safe to snapshot: _publish_lock serialises every enqueue.
         reservations = {
-            dest: await self.store.acall("reservations", dest, repost_hours)
+            dest: await self._shared("reservations", dest, repost_hours)
             for dest, _, _ in destinations
         }
         # A successful outbox reservation suppresses the other watch route
         # for that notifier only. Invalid or unavailable destinations can fall back.
         for dest, notify, _ in destinations:
             if notify in other_watch_destinations:
-                other_ids, other_recent = await self.store.acall(
+                other_ids, other_recent = await self._shared(
                     "reservations", other_watch_destinations[notify], repost_hours
                 )
                 ids, recent = reservations[dest]
                 reservations[dest] = (ids | other_ids, recent + other_recent)
         headline_reservations = {
-            dest: await self.store.acall("reservations", dest, repost_hours, include_headlines=True)
+            dest: await self._shared("reservations", dest, repost_hours, include_headlines=True)
             for dest, _, _ in destinations
         }
         run = Run(
@@ -845,7 +866,7 @@ class DigestPipeline:
             profile=profile,
             threshold=float(profile.get("minimum_score", 2.5)),
             profile_key=profile_key,
-            feedback=await self.store.acall("feedback_weights"),
+            feedback=await self._shared("feedback_weights"),
             sources_by_url=sources_by_url,
             candidates=candidates,
         )
@@ -871,7 +892,7 @@ class DigestPipeline:
                 }
                 run.recent_vecs = {rid: all_vecs[rid] for rid in recent_ids if rid in all_vecs}
             if hasattr(self.store, "feedback_embeddings"):
-                run.liked_vecs, run.disliked_vecs = await self.store.acall(
+                run.liked_vecs, run.disliked_vecs = await self._shared(
                     "feedback_embeddings", embed_key
                 )
         return run
@@ -956,6 +977,64 @@ class DigestPipeline:
         uses_models = ai_mode in ("shadow", "on") or embed_mode in ("shadow", "on")
         since = time.time() - float(cfg["max_age_hours"]) * 3600
         articles = await self.store.acall("route_candidates", since)
+        # Every story x every topic's keywords: CPU work, kept off the event loop.
+        keywords = {topic["name"]: self.keywords.get(topic["name"]) for topic in targets}
+        decided, waiting = await asyncio.to_thread(
+            self._keyword_routes,
+            articles,
+            targets,
+            keywords,
+            max_topics,
+            keyword_mode,
+            uses_models,
+            metrics,
+        )
+        metrics["keyword"] += await self.store.acall("route_many", decided)
+        if waiting and time.monotonic() >= self._next_ai_route:
+            self._next_ai_route = time.monotonic() + float(cfg["interval_minutes"]) * 60
+            if embed_mode in ("shadow", "on"):
+                waiting = await self._route_with_embeddings(
+                    waiting, targets, cfg, embed_mode, metrics
+                )
+                await self._backfill_feedback_embeddings(cfg, metrics)
+            if ai_mode in ("shadow", "on"):
+                await self._route_with_model(waiting, targets, cfg, ai_mode, metrics)
+            else:
+                for article in waiting:
+                    self._log_shadow(article, [])
+                await self.store.acall(
+                    "route_many",
+                    [
+                        (article["id"], article["_picks"], "keywords", self._detail(article))
+                        for article in waiting
+                    ],
+                )
+        if any(
+            metrics[k] for k in ("keyword", "embedding", "ai", "shadow", "calls", "embed_calls")
+        ):
+            logger.info(
+                "Routing: %s (model calls today %d/%d, embedding calls %d/%d)",
+                metrics,
+                self._route_budget.used(),
+                self._route_budget.per_day,
+                self._embed_budget.used(),
+                self._embed_budget.per_day,
+            )
+        return metrics
+
+    def _keyword_routes(
+        self,
+        articles: list[dict],
+        targets: list[dict],
+        keywords: dict[str, tuple[list[str], list[str]]],
+        max_topics: int,
+        keyword_mode: str,
+        uses_models: bool,
+        metrics: dict,
+    ) -> tuple[list[tuple], list[dict]]:
+        """Keyword routing for *articles*: the routes to record now, as
+        (article, picks, state, detail), and the stories left for the models."""
+        decided: list[tuple] = []
         waiting: list[dict] = []
         for article in articles:
             source = self.source_config.get(article.get("source_url", ""), {})
@@ -966,7 +1045,7 @@ class DigestPipeline:
             else:
                 shared = source.get("share") is not False
             if not shared:
-                await self.store.acall("route", article["id"], [], "unshared")
+                decided.append((article["id"], [], "unshared", None))
                 continue
             metrics["considered"] += 1
             linked = set(article.get("linked") or [])
@@ -976,7 +1055,7 @@ class DigestPipeline:
                 name = topic["name"]
                 if name in linked:
                     continue
-                include, exclude = self.keywords.get(name)
+                include, exclude = keywords[name]
                 profile = {**self.profile, **topic.get("profile", {})}
                 if vetoed(article, [*exclude, *profile.get("exclude", [])]):
                     continue
@@ -998,42 +1077,14 @@ class DigestPipeline:
             slots = max_topics - len(picks)
             if slots <= 0 or not choices or not uses_models:
                 self._log_shadow(article, None)
-                metrics["keyword"] += await self.store.acall(
-                    "route", article["id"], picks, "keywords", self._detail(article)
-                )
+                decided.append((article["id"], picks, "keywords", self._detail(article)))
                 continue
             # Clear matches don't wait for the models.
             if picks:
-                metrics["keyword"] += await self.store.acall("route", article["id"], picks, None)
+                decided.append((article["id"], picks, None, None))
             article.update(_picks=picks, _choices=choices, _slots=slots)
             waiting.append(article)
-        if waiting and time.monotonic() >= self._next_ai_route:
-            self._next_ai_route = time.monotonic() + float(cfg["interval_minutes"]) * 60
-            if embed_mode in ("shadow", "on"):
-                waiting = await self._route_with_embeddings(
-                    waiting, targets, cfg, embed_mode, metrics
-                )
-                await self._backfill_feedback_embeddings(cfg, metrics)
-            if ai_mode in ("shadow", "on"):
-                await self._route_with_model(waiting, targets, cfg, ai_mode, metrics)
-            else:
-                for article in waiting:
-                    self._log_shadow(article, [])
-                    await self.store.acall(
-                        "route", article["id"], article["_picks"], "keywords", self._detail(article)
-                    )
-        if any(
-            metrics[k] for k in ("keyword", "embedding", "ai", "shadow", "calls", "embed_calls")
-        ):
-            logger.info(
-                "Routing: %s (model calls today %d/%d, embedding calls %d/%d)",
-                metrics,
-                self._route_budget.used(),
-                self._route_budget.per_day,
-                self._embed_budget.used(),
-                self._embed_budget.per_day,
-            )
-        return metrics
+        return decided, waiting
 
     @staticmethod
     def _detail(article: dict, ai: list | None = None) -> dict:

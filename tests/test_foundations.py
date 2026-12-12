@@ -97,3 +97,19 @@ async def test_supervisor_restarts_failed_component():
     with pytest.raises(asyncio.CancelledError):
         await supervise("test", component, max_backoff=0)
     assert attempts == 2
+
+
+def test_migration_9_indexes_lookups_outside_primary_keys(tmp_path):
+    db = sqlite3.connect(tmp_path / "articles.sqlite3")
+    with db:
+        migrate(db)
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"articles_collected", "topic_articles_article", "outbox_due"} <= names
+    plan = " ".join(
+        str(r[-1])
+        for r in db.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM outbox WHERE state='pending' AND next_attempt<=1"
+        )
+    )
+    assert "outbox_due" in plan
+    db.close()
