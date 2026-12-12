@@ -142,6 +142,30 @@ digest:
       - "emergency directive"
       - "out-of-band"
 
+  # Themes: when many outlets cover one developing story (a wave of attacks, a
+  # vulnerability under exploitation, a big launch), post it ONCE as a theme in
+  # each listed channel: a short grounded overview plus links to the outlets
+  # covering it. Later coverage is added as replies in its thread (at most every
+  # update_minutes, with a "what's new" summary once update_summary_min new
+  # reports have come in) and those stories are left out of the channel's topic
+  # digests. Stories come from the topics that post to the channel. A pass runs
+  # every interval_minutes (active hours only) and just before each of those
+  # topics' digests; `!digest themes` runs one now. Model calls: one per pass
+  # whose shortlist changed, plus one per new theme or summarized update.
+  themes:
+    channels: ["#news"]            # channels whose topics are themed; [] = off
+    window_hours: 36               # stories this recent can form or join a theme
+    baseline_days: 14              # what counts as normal coverage of a term
+    interval_minutes: 30
+    min_stories: 4                 # a new theme needs this many stories...
+    min_outlets: 3                 #   ...from this many different outlets
+    max_candidates: 180            # bursting stories offered to the model per pass
+    max_new_per_day: 6             # rolling 24 h, per channel
+    update_minutes: 120            # thread replies at most this often per theme
+    update_summary_min: 4          # new reports needed for a "what's new" summary (0 = never)
+    active_hours: 48               # a theme with no new coverage for this long closes
+    max_links: 8                   # links shown per post; the rest are counted
+
   # Routing: stories from every source (config/sources.yaml) are offered to each
   # topic that has a `description`, in three stages:
   #   1. keywords: a topic keyword in the headline (no model calls);

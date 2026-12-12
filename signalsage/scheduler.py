@@ -1,6 +1,7 @@
 """APScheduler-based digest scheduler — one job registered per topic."""
 
 import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from datetime import time as dtime
@@ -16,6 +17,7 @@ from signalsage.digest.pipeline import DigestPipeline
 from signalsage.digest.routing import SHARED_TOPIC
 from signalsage.digest.stages import alert_min_affected
 from signalsage.digest.store import ArticleStore
+from signalsage.digest.themes import theme_settings
 from signalsage.digest.watch import WatchKeywords
 
 logger = logging.getLogger(__name__)
@@ -167,6 +169,8 @@ class DigestScheduler:
         for source in unpinned:
             self.pipeline.source_config.setdefault(source["url"], source)
         self._shared_topic = {"name": SHARED_TOPIC, "sources": unpinned} if unpinned else None
+        # Theme passes: when each channel last ran (monotonic seconds).
+        self._theme_last: dict[str, float] = {}
         if self._topics:
             interval = max(1, int((pipeline_settings or {}).get("collection_minutes", 15)))
             self._scheduler.add_job(
@@ -207,6 +211,60 @@ class DigestScheduler:
                 logger.exception("Routing failed; stories stay with their own topics")
         await self.store.acall("prune", int(self.pipeline.settings.get("retention_days", 90)))
         await self._urgent_pass()
+        await self._theme_pass()
+
+    def _destination_keys(self, topic: dict) -> frozenset[str]:
+        return frozenset(d for d, _, _ in self.pipeline.destinations(topic))
+
+    def _theme_channels(self) -> list[tuple[str, list[str]]]:
+        """(channel, names of the topics that post there) for each themed channel."""
+        out = []
+        for channel in theme_settings(self.pipeline.settings)["channels"]:
+            keys = self._destination_keys({"digest_channel": channel})
+            topics = [
+                t["name"]
+                for t in self._topics
+                if not t.get("watch_mode") and self._destination_keys(t) == keys
+            ]
+            if keys and topics:
+                out.append((channel, topics))
+        return out
+
+    async def _theme_pass(
+        self, topic: dict | None = None, max_age: float | None = None, force: bool = False
+    ) -> None:
+        """Run the theme pass for each themed channel that's due.
+
+        Due means ``interval_minutes`` since its last pass, or *max_age* seconds
+        when given (a topic digest refreshes its channel's themes first, so a
+        story that just joined a theme isn't posted on its own). *topic* limits
+        it to that topic's channel. Quiet hours skip it unless *force*.
+        """
+        if self.summarizer is None or (not force and not self._in_active_hours()):
+            return
+        interval = float(theme_settings(self.pipeline.settings)["interval_minutes"]) * 60
+        wanted = self._destination_keys(topic) if topic is not None else None
+        for channel, topics in self._theme_channels():
+            if wanted is not None and self._destination_keys({"digest_channel": channel}) != wanted:
+                continue
+            due = interval if max_age is None else max_age
+            last = self._theme_last.get(channel)
+            if not force and last is not None and time.monotonic() - last < due:
+                continue
+            self._theme_last[channel] = time.monotonic()
+            try:
+                await self.pipeline.publish_themes(
+                    channel, topics, delivery_allowed=None if force else self._in_active_hours
+                )
+            except Exception:
+                logger.exception("Theme pass failed for %s", channel)
+
+    async def run_themes_now(self) -> bool:
+        """Run every themed channel's pass now (``!digest themes``); False if none."""
+        if not self._theme_channels():
+            return False
+        await self._theme_pass(force=True)
+        return True
 
     async def _urgent_pass(self, only: dict | None = None):
         """Post any topic's urgent stories to ``digest.urgent.channel`` straight away.
@@ -271,6 +329,8 @@ class DigestScheduler:
             await progress(f"Fetching articles for {topic['name']}...")
         try:
             await self.pipeline.collect_if_idle(topic)
+            if override_channel is None:
+                await self._theme_pass(topic, max_age=600)
             if progress:
                 await progress("Selecting and summarizing relevant articles...")
             await self.pipeline.publish(

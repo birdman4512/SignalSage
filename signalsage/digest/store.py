@@ -375,6 +375,14 @@ class ArticleStore:
                     "SELECT article FROM deliveries d WHERE destination=?" + only, (destination,)
                 )
             }
+            # A story in one of this destination's themes belongs to that theme's
+            # thread (it may not be posted there yet): no topic posts it alone.
+            ids.update(
+                row[0]
+                for row in db.execute(
+                    "SELECT identity FROM theme_stories WHERE destination=?", (destination,)
+                )
+            )
             if repost_hours > 0:
                 ids.update(
                     row[0]
@@ -787,6 +795,229 @@ class ArticleStore:
                 """DELETE FROM embeddings WHERE created<?
                 AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.article=embeddings.article)""",
                 (time.time() - 14 * 86400,),
+            )
+            # Themes quiet for two weeks are history; their stories are free again.
+            old = [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM themes WHERE updated<?", (time.time() - 14 * 86400,)
+                )
+            ]
+            for theme in old:
+                db.execute("DELETE FROM theme_stories WHERE theme=?", (theme,))
+                db.execute("DELETE FROM theme_messages WHERE theme=?", (theme,))
+                db.execute("DELETE FROM themes WHERE id=?", (theme,))
+            # A pruned superseded version hands its theme place to the newest one.
+            db.execute(
+                """UPDATE theme_stories SET article=(SELECT a.id FROM articles a
+                    WHERE a.identity=theme_stories.identity ORDER BY a.collected DESC LIMIT 1)
+                WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=theme_stories.article)
+                AND EXISTS (SELECT 1 FROM articles a WHERE a.identity=theme_stories.identity)"""
+            )
+            db.execute(
+                """DELETE FROM theme_stories WHERE NOT EXISTS
+                (SELECT 1 FROM articles a WHERE a.id=theme_stories.article)"""
+            )
+
+    # ------------------------------------------------------------------ #
+    # Themes (see signalsage.digest.themes)                                #
+    # ------------------------------------------------------------------ #
+
+    def theme_pool(self, topics: list[str], since: float) -> list[dict]:
+        """Latest versions collected since *since*, linked to any of *topics*
+        and not rejected by all of them. Listings with ``facts`` aren't news
+        coverage, so they're left out."""
+        if not topics:
+            return []
+        marks = ",".join("?" * len(topics))
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT a.* FROM articles a WHERE a.collected>=?
+                AND EXISTS (SELECT 1 FROM topic_articles t WHERE t.article=a.id
+                    AND t.topic IN ({marks}) AND t.state!='rejected')
+                AND NOT EXISTS (SELECT 1 FROM articles newer
+                    WHERE newer.identity=a.identity AND newer.collected>a.collected)
+                ORDER BY a.collected DESC""",
+                (since, *topics),
+            ).fetchall()
+        return [a for a in (self._article(row) for row in rows) if not a.get("facts")]
+
+    def theme_baseline(self, topics: list[str], since: float, until: float) -> list[dict]:
+        """Headline and link of each story collected between *since* and *until*."""
+        if not topics:
+            return []
+        marks = ",".join("?" * len(topics))
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT json_extract(a.data,'$.title'), json_extract(a.data,'$.link')
+                FROM articles a WHERE a.collected>=? AND a.collected<?
+                AND EXISTS (SELECT 1 FROM topic_articles t WHERE t.article=a.id
+                    AND t.topic IN ({marks}))
+                AND NOT EXISTS (SELECT 1 FROM articles newer WHERE newer.identity=a.identity
+                    AND newer.collected>a.collected AND newer.collected<?)""",
+                (since, until, *topics, until),
+            ).fetchall()
+        return [{"title": title or "", "link": link or ""} for title, link in rows]
+
+    def theme_assigned(self, destination: str) -> set[str]:
+        """Identities already in one of *destination*'s themes."""
+        with self.connect() as db:
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT identity FROM theme_stories WHERE destination=?", (destination,)
+                )
+            }
+
+    def active_themes(self, destination: str, since: float) -> list[dict]:
+        """*destination*'s themes with coverage added since *since*, each with its
+        stories (article dicts, newest first; ``_posted`` marks those shown)."""
+        with self.connect() as db:
+            themes = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM themes WHERE destination=? AND updated>=? ORDER BY created",
+                    (destination, since),
+                )
+            ]
+            for theme in themes:
+                rows = db.execute(
+                    """SELECT a.*, s.posted AS theme_posted FROM theme_stories s
+                    JOIN articles a ON a.id=s.article WHERE s.theme=?
+                    ORDER BY a.collected DESC""",
+                    (theme["id"],),
+                ).fetchall()
+                stories = []
+                for row in rows:
+                    article = self._article(row)
+                    article["_posted"] = row["theme_posted"]
+                    stories.append(article)
+                theme["stories"] = stories
+                theme["card"] = json.loads(theme["card"]) if theme.get("card") else None
+        return themes
+
+    def themes_created_since(self, destination: str, since: float) -> int:
+        with self.connect() as db:
+            return int(
+                db.execute(
+                    "SELECT COUNT(*) FROM themes WHERE destination=? AND created>=?",
+                    (destination, since),
+                ).fetchone()[0]
+            )
+
+    def create_theme(self, destination: str, name: str, articles: list[dict]) -> str:
+        """A new theme for *destination* holding *articles*; returns its id."""
+        theme = str(uuid.uuid4())
+        now = time.time()
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO themes(id,destination,name,created,updated) VALUES(?,?,?,?,?)",
+                (theme, destination, name, now, now),
+            )
+            self._add_theme_stories(db, destination, theme, articles, now)
+        return theme
+
+    def add_theme_stories(self, destination: str, theme: str, articles: list[dict]) -> int:
+        """Reserve *articles* for *theme*; returns how many were new to it."""
+        now = time.time()
+        with self.connect() as db:
+            added = self._add_theme_stories(db, destination, theme, articles, now)
+            if added:
+                db.execute("UPDATE themes SET updated=? WHERE id=?", (now, theme))
+        return added
+
+    @staticmethod
+    def _add_theme_stories(db, destination, theme, articles, now) -> int:
+        added = 0
+        for article in articles:
+            cursor = db.execute(
+                """INSERT OR IGNORE INTO theme_stories(destination,identity,article,theme,added)
+                VALUES(?,?,?,?,?)""",
+                (destination, article["identity"], article["id"], theme, now),
+            )
+            added += cursor.rowcount
+        return added
+
+    def enqueue_theme(
+        self,
+        destination: str,
+        topic: str,
+        body: dict,
+        theme: str,
+        articles: list[dict],
+        card: dict | None = None,
+        overview: str | None = None,
+    ) -> str:
+        """Persist a theme post (or thread reply) covering *articles*.
+
+        Each story counts as delivered to *destination*: a headline-only
+        delivery gives way, an earlier full delivery stays. *card* (the
+        parent post's content) and *overview* are kept for later updates.
+        """
+        outbox_id = str(uuid.uuid4())
+        now = time.time()
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO outbox(id,destination,topic,body,created) VALUES(?,?,?,?,?)",
+                (outbox_id, destination, topic, json.dumps(body), now),
+            )
+            for item in articles:
+                db.execute(
+                    "DELETE FROM deliveries WHERE destination=? AND article=? AND headline=1",
+                    (destination, item["id"]),
+                )
+                db.execute(
+                    """INSERT OR IGNORE INTO deliveries(destination,article,outbox,headline)
+                    VALUES(?,?,?,0)""",
+                    (destination, item["id"], outbox_id),
+                )
+                db.execute(
+                    """UPDATE theme_stories SET posted=? WHERE destination=? AND identity=?
+                    AND theme=?""",
+                    (now, destination, item["identity"], theme),
+                )
+            db.execute("UPDATE themes SET posted=? WHERE id=?", (now, theme))
+            if card is not None:
+                db.execute("UPDATE themes SET card=? WHERE id=?", (json.dumps(card), theme))
+            if overview is not None:
+                db.execute("UPDATE themes SET overview=? WHERE id=?", (overview, theme))
+        return outbox_id
+
+    def set_theme_message(self, theme: str, platform: str, message: str) -> None:
+        """Remember the posted theme message (``channel:ts``) its replies thread under."""
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO theme_messages(theme,platform,message) VALUES(?,?,?)",
+                (theme, platform, message),
+            )
+
+    def theme_message(self, theme: str, platform: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT message FROM theme_messages WHERE theme=? AND platform=?",
+                (theme, platform),
+            ).fetchone()
+        return row[0] if row else None
+
+    def extend_message_stories(self, platform: str, message: str, articles: list[str]) -> None:
+        """Append *articles* to a post's story list, so follow-up questions in its
+        thread can draw on coverage added later."""
+        with self.connect() as db:
+            last = db.execute(
+                "SELECT COALESCE(MAX(position),0) FROM message_stories WHERE platform=? AND message=?",
+                (platform, message),
+            ).fetchone()[0]
+            known = {
+                row[0]
+                for row in db.execute(
+                    "SELECT article FROM message_stories WHERE platform=? AND message=?",
+                    (platform, message),
+                )
+            }
+            fresh = [a for a in dict.fromkeys(articles) if a not in known]
+            db.executemany(
+                "INSERT OR REPLACE INTO message_stories(platform,message,position,article) VALUES(?,?,?,?)",
+                [(platform, message, last + i, a) for i, a in enumerate(fresh, 1)],
             )
 
     def leak_listings(

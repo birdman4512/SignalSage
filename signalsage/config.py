@@ -123,6 +123,7 @@ def validate_config(config: dict) -> dict:
             for key in ("max_ai_calls_per_day", "max_embed_stories_per_day", "max_embed_per_pass"):
                 if key in routing:
                     _positive_number(routing[key], f"digest.routing.{key}", allow_zero=True)
+        _validate_themes(digest.get("themes"))
         urgent = digest.get("urgent")
         if urgent:
             if not isinstance(urgent, dict):
@@ -135,6 +136,38 @@ def validate_config(config: dict) -> dict:
             if not isinstance(urgent.get("alert_keywords") or [], list):
                 raise ConfigError("digest.urgent.alert_keywords must be a list")
     return config
+
+
+def _validate_themes(themes: Any) -> None:
+    """``digest.themes``: a mapping (or false/absent for off)."""
+    if themes is None or themes is False:
+        return
+    if not isinstance(themes, dict):
+        raise ConfigError("digest.themes must be a mapping")
+    channels = themes.get("channels") or []
+    if not isinstance(channels, list):
+        raise ConfigError("digest.themes.channels must be a list")
+    for channel in channels:
+        _validate_digest_channel(channel, "digest.themes.channels", required=True)
+    for key in (
+        "window_hours",
+        "baseline_days",
+        "interval_minutes",
+        "min_stories",
+        "min_outlets",
+        "max_candidates",
+        "update_minutes",
+        "active_hours",
+        "max_links",
+    ):
+        if key in themes:
+            _positive_number(themes[key], f"digest.themes.{key}")
+    for key in ("max_new_per_day", "update_summary_min"):
+        if key in themes:
+            _positive_number(themes[key], f"digest.themes.{key}", allow_zero=True)
+    window = themes.get("window_hours", 36)
+    if themes.get("baseline_days", 14) * 24 <= window:
+        raise ConfigError("digest.themes.baseline_days must reach back beyond window_hours")
 
 
 def _validate_digest_channel(value: Any, path: str, *, required: bool = False) -> None:

@@ -352,6 +352,8 @@ class SlackBot:
         payloads = meta.get("_payloads")
         if payloads is None:
             payloads = format_digest_slack_message(topic_name, summary, lookback, meta=meta)
+        # A theme update replies in its theme's thread ("channel_id:ts").
+        thread_channel, _, thread_ts = str(meta.get("_thread") or "").partition(":")
         for index, payload in enumerate(payloads):
             if index < meta.get("_offset", 0):
                 continue
@@ -359,7 +361,12 @@ class SlackBot:
                 payload["client_msg_id"] = str(
                     uuid.uuid5(uuid.NAMESPACE_URL, f"{meta['_delivery_id']}:{index}")
                 )
-            response = await self.app.client.chat_postMessage(channel=ch, **payload)
+            if thread_ts:
+                response = await self.app.client.chat_postMessage(
+                    channel=thread_channel, thread_ts=thread_ts, **payload
+                )
+            else:
+                response = await self.app.client.chat_postMessage(channel=ch, **payload)
             articles = meta.get("articles") or []
             if meta.get("single"):
                 if index == 0 and articles:
@@ -374,6 +381,21 @@ class SlackBot:
                 await meta["_ack_async"](index + 1)
             elif meta.get("_ack"):
                 meta["_ack"](index + 1)
+        parent = meta.get("_parent")
+        if thread_ts and isinstance(parent, dict):
+            # Best effort: the reply is out, so a failure mustn't re-send it.
+            try:
+                updated = format_digest_slack_message(
+                    topic_name, parent["summary"], meta=parent.get("meta") or {}
+                )[0]
+                await self.app.client.chat_update(
+                    channel=thread_channel,
+                    ts=thread_ts,
+                    text=updated["text"],
+                    blocks=updated["blocks"],
+                )
+            except Exception as exc:
+                logger.debug("Could not refresh theme post %s: %s", thread_ts, exc)
 
     async def _seed_votes(
         self, response, meta: dict, index: int, names: list[str] | tuple[str, ...] = ("+1", "-1")

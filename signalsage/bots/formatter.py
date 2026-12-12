@@ -704,6 +704,132 @@ def _combined_digest_slack(topic_name: str, summary: str, meta: dict) -> list[di
     ]
 
 
+THEME_ICON = "🧵"
+
+
+def theme_parts(summary: str) -> tuple[dict, list[dict], int]:
+    """(theme, link items, count of further stories) from a theme post payload."""
+    try:
+        data = json.loads(summary)
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    raw_theme = data.get("theme")
+    theme: dict = raw_theme if isinstance(raw_theme, dict) else {}
+    items = [i for i in data.get("items") or [] if isinstance(i, dict) and i.get("headline")]
+    try:
+        more = max(0, int(data.get("more") or 0))
+    except (TypeError, ValueError):
+        more = 0
+    return theme, items, more
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _theme_links(items: list[dict]) -> str:
+    from signalsage.digest.ranking import canonical_url
+
+    lines = []
+    for item in items[:15]:
+        title = _escape_mrkdwn(str(item.get("headline", ""))[:160])
+        url = canonical_url(str(item.get("url", "")))
+        source = _escape_mrkdwn(str(item.get("outlet") or _source_label(url))[:48])
+        lines.append(
+            "• " + (f"<{url}|{title}>" if url else title) + (f"  ·  _{source}_" if source else "")
+        )
+    return "\n".join(lines)
+
+
+def _theme_slack(summary: str, meta: dict) -> list[dict]:
+    """A theme: one developing story, with links to every outlet covering it.
+
+    The parent post ("card") leads with the theme as a header, the counts and
+    a short overview, then the coverage. Later coverage arrives as replies in
+    its thread ("reply"), and the parent's counts are refreshed.
+    """
+    theme, items, more = theme_parts(summary)
+    name = str(theme.get("name") or "Developing story")[:140]
+    if meta.get("theme") == "reply":
+        new = int(theme.get("new") or len(items))
+        lead = f"*{_plural(new, 'new report')}*  ·  {THEME_ICON} _{_escape_mrkdwn(name)}_"
+        blocks: list[dict] = [{"type": "section", "text": {"type": "mrkdwn", "text": lead}}]
+        if update := str(theme.get("update") or "").strip():
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": f"*What's new:* {_escape_mrkdwn(update)}"},
+                }
+            )
+        if items:
+            blocks.append(
+                {"type": "section", "text": {"type": "mrkdwn", "text": _theme_links(items)[:2900]}}
+            )
+        if more:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [{"type": "mrkdwn", "text": f"+{_plural(more, 'more report')}"}],
+                }
+            )
+        text = f"{THEME_ICON} {name}: {_plural(new, 'new report')}"
+    else:
+        stories, outlets = int(theme.get("stories") or len(items)), int(theme.get("outlets") or 0)
+        facts = [f"Developing story  ·  {_plural(stories, 'report')}"]
+        if outlets:
+            facts[0] += f" from {_plural(outlets, 'outlet')}"
+        if since := str(theme.get("since") or ""):
+            facts.append(f"since {since}")
+        if updated := str(theme.get("updated") or ""):
+            facts.append(f"updated {updated}")
+        blocks = [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": f"{THEME_ICON}  {name}"[:150],
+                    "emoji": True,
+                },
+            },
+            {
+                "type": "context",
+                "elements": [{"type": "mrkdwn", "text": _escape_mrkdwn("  ·  ".join(facts))}],
+            },
+        ]
+        if overview := str(theme.get("overview") or "").strip():
+            blocks.append(
+                {"type": "section", "text": {"type": "mrkdwn", "text": _escape_mrkdwn(overview)}}
+            )
+        blocks.append({"type": "divider"})
+        if items:
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": ("*Coverage*\n" + _theme_links(items))[:2900],
+                    },
+                }
+            )
+        footer = "New coverage is added in this thread"
+        if more:
+            footer = f"+{_plural(more, 'more report')}  ·  " + footer
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": footer}]})
+        text = f"{THEME_ICON} {name}: {_plural(stories, 'report')}"
+        if outlets:
+            text += f" from {_plural(outlets, 'outlet')}"
+    return [
+        {
+            "text": _escape_mrkdwn(text),
+            "blocks": blocks,
+            "unfurl_links": False,
+            "unfurl_media": False,
+        }
+    ]
+
+
 def format_digest_slack_message(
     topic_name: str,
     summary: str,
@@ -724,6 +850,9 @@ def format_digest_slack_message(
     window = f"last {lookback}" if lookback else today
     top_n = int((meta or {}).get("top_stories_count", 10))
     bare = bool((meta or {}).get("bare"))
+
+    if (meta or {}).get("theme"):
+        return _theme_slack(summary, meta or {})
 
     if (meta or {}).get("combined"):
         return _combined_digest_slack(topic_name, summary, meta or {})

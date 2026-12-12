@@ -5,8 +5,12 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from . import reddit
+from signalsage.llm.base import LLMRateLimitError
+
+from . import reddit, themes
 from .collection import collect_source, fetch_article_text
 from .enrichers import ENRICHERS
 from .fetcher import _transcribe_audio, clean_title, parse_lookback
@@ -38,6 +42,9 @@ from .store import ArticleStore
 from .transcripts import fetch_transcript, select_passages, transcript_url
 
 logger = logging.getLogger(__name__)
+
+# The outbox "topic" of theme posts (also the Slack/Discord notification label).
+THEMES_TOPIC = "Developing stories"
 
 
 class DigestPipeline:
@@ -105,6 +112,10 @@ class DigestPipeline:
             save=_budget_saver("budget:embed"),
         )
         self._next_ai_route = 0.0
+        # Theme passes: the last shortlist sent per destination (an unchanged
+        # one isn't sent again) and baseline term counts, refreshed every 6 h.
+        self._theme_last_shortlist: dict[str, str] = {}
+        self._theme_baseline: dict[tuple, tuple[float, object]] = {}
         reddit.configure(self.settings.get("reddit"))
 
     async def collect(self, topic: dict) -> int:
@@ -474,6 +485,258 @@ class DigestPipeline:
                 if delivery_allowed():
                     await STAGES["enqueue"](run)
         await self.flush(allowed=delivery_allowed)
+
+    # ------------------------------------------------------------------ #
+    # Themes                                                               #
+    # ------------------------------------------------------------------ #
+
+    async def publish_themes(
+        self, channel: str, topics: list[str], delivery_allowed: Callable | None = None
+    ) -> dict:
+        """One theme pass for *channel*, over the stories of *topics* (its topics).
+
+        Finds bursting stories, has the model group them into the channel's
+        active themes or new ones, posts each new theme once and adds later
+        coverage to its thread. See :mod:`signalsage.digest.themes`.
+        """
+        metrics = {"shortlisted": 0, "assigned": 0, "new": 0, "replies": 0, "skipped": 0}
+        if self.summarizer is None or not hasattr(self.summarizer, "group_themes"):
+            return metrics
+        cfg = themes.theme_settings(self.settings)
+        async with self._publish_lock:
+            if delivery_allowed is not None and not delivery_allowed():
+                return metrics
+            for destination, notify, resolved in self.destinations({"digest_channel": channel}):
+                try:
+                    await self._theme_pass(destination, notify, resolved, topics, cfg, metrics)
+                except LLMRateLimitError as exc:
+                    logger.warning("Theme pass for %s paused: %s", destination, exc)
+                except Exception:
+                    logger.exception("Theme pass failed for %s", destination)
+        if any(metrics.values()):
+            logger.info("Themes %s: %s", channel, metrics)
+        await self.flush(allowed=delivery_allowed)
+        return metrics
+
+    async def _theme_pass(self, destination, notify, channel, topics, cfg, metrics) -> None:
+        now = time.time()
+        window_hours = float(cfg["window_hours"])
+        baseline_days = float(cfg["baseline_days"])
+        min_stories, min_outlets = int(cfg["min_stories"]), int(cfg["min_outlets"])
+        pool = await self.store.acall("theme_pool", topics, now - window_hours * 3600)
+        assigned = await self.store.acall("theme_assigned", destination)
+        themes.annotate(pool)
+        baseline = await self._baseline_counts(topics, now, window_hours, baseline_days)
+        short, _ = await asyncio.to_thread(
+            themes.shortlist,
+            pool,
+            baseline,
+            baseline_days - window_hours / 24,
+            window_hours,
+            int(cfg["max_candidates"]),
+            assigned,
+        )
+        metrics["shortlisted"] += len(short)
+        active = await self._active_themes(destination, now, cfg)
+        key = fingerprint([[s["id"] for s in short], [t["id"] for t in active]])
+        if short and key != self._theme_last_shortlist.get(destination):
+            groups = await self.summarizer.group_themes(short, active, min_stories, min_outlets)
+            self._theme_last_shortlist[destination] = key
+            await self._apply_theme_groups(destination, groups, cfg, metrics)
+            active = await self._active_themes(destination, now, cfg)
+        for theme in active:
+            if theme["posted"] is None:
+                await self._post_theme(destination, notify, channel, theme, cfg)
+                metrics["new"] += 1
+            elif any(not s["_posted"] for s in theme["stories"]) and (
+                now - theme["posted"] >= float(cfg["update_minutes"]) * 60
+            ):
+                await self._post_theme_update(destination, notify, channel, theme, cfg)
+                metrics["replies"] += 1
+
+    async def _active_themes(self, destination: str, now: float, cfg: dict) -> list[dict]:
+        active = await self.store.acall(
+            "active_themes", destination, now - float(cfg["active_hours"]) * 3600
+        )
+        for theme in active:
+            themes.annotate(theme["stories"])
+        return active
+
+    async def _baseline_counts(self, topics, now, window_hours, baseline_days):
+        """Term counts of the weeks before the window; recomputed every 6 hours."""
+        key = (tuple(sorted(topics)), window_hours, baseline_days)
+        cached = self._theme_baseline.get(key)
+        if cached and now - cached[0] < 6 * 3600:
+            return cached[1]
+        rows = await self.store.acall(
+            "theme_baseline", topics, now - baseline_days * 86400, now - window_hours * 3600
+        )
+        counts = await asyncio.to_thread(
+            themes.baseline_counts, (themes.display_title(r) for r in rows)
+        )
+        self._theme_baseline[key] = (now, counts)
+        return counts
+
+    async def _apply_theme_groups(self, destination, groups, cfg, metrics) -> None:
+        """Add grouped stories to active themes; create the new themes that qualify."""
+        min_stories, min_outlets = int(cfg["min_stories"]), int(cfg["min_outlets"])
+        created = await self.store.acall("themes_created_since", destination, time.time() - 86400)
+        for group in groups:
+            stories = group["stories"]
+            if group["theme"] is not None:
+                metrics["assigned"] += await self.store.acall(
+                    "add_theme_stories", destination, group["theme"]["id"], stories
+                )
+                continue
+            outlets = {s["_outlet"] for s in stories}
+            if len(stories) < min_stories or len(outlets) < min_outlets:
+                metrics["skipped"] += 1
+                continue
+            if created >= int(cfg["max_new_per_day"]):
+                logger.info("Theme %r waits: %d new themes today", group["name"], created)
+                metrics["skipped"] += 1
+                continue
+            created += 1
+            await self.store.acall("create_theme", destination, group["name"], stories)
+            metrics["assigned"] += len(stories)
+
+    async def _theme_texts(self, stories: list[dict], limit: int) -> list[dict]:
+        """Up to *limit* stories from different outlets to brief the model with.
+
+        Stories with a direct link come first, with their full text: an
+        aggregator's link can't be fetched, leaving only its feed excerpt.
+        Measured: a briefing from one full text and five excerpts drifted into
+        an unrelated story; from six full texts it stayed on topic.
+        """
+        direct = themes.coverage([s for s in stories if not themes.aggregated(s)], limit)
+        picked = direct + themes.coverage(
+            [s for s in stories if themes.aggregated(s)], limit - len(direct)
+        )
+        for story in picked:
+            if story.get("body") or themes.aggregated(story):
+                continue
+            try:
+                await self.prepare(
+                    story, self.source_config.get(story.get("source_url", "")), [], []
+                )
+            except Exception as exc:
+                logger.debug("Theme story %s: no full text: %s", story["id"][:12], exc)
+        return picked
+
+    def _clock(self, ts: float) -> str:
+        """*ts* as "Thu 14:05" in the digest timezone, for theme posts."""
+        try:
+            zone = ZoneInfo(str(self.settings.get("timezone", "UTC")))
+        except Exception:
+            zone = ZoneInfo("UTC")
+        return datetime.fromtimestamp(ts, zone).strftime("%a %H:%M")
+
+    def _theme_card(self, theme: dict, overview: str | None, cfg: dict) -> dict:
+        """The parent post's content: name, overview, counts and its links."""
+        stories = theme["stories"]
+        first = min(
+            (float(s.get("published_ts") or s.get("collected") or time.time()) for s in stories),
+            default=time.time(),
+        )
+        shown = themes.coverage(stories, int(cfg["max_links"]))
+        return {
+            "theme": {
+                "name": theme["name"],
+                "overview": overview or "",
+                "stories": len(stories),
+                "outlets": len({s["_outlet"] for s in stories}),
+                "since": self._clock(first),
+            },
+            "items": [themes.link_item(s) for s in shown],
+            "more": max(0, len(stories) - len(shown)),
+        }
+
+    async def _post_theme(self, destination, notify, channel, theme, cfg) -> None:
+        """Post a new theme: overview from up to six outlets' text, then its links."""
+        overview = None
+        sources = await self._theme_texts(theme["stories"], 6)
+        try:
+            briefing = await self.summarizer.summarize_theme(theme["name"], sources)
+            overview = briefing["overview"]
+        except Exception as exc:
+            # Still worth posting (quota gone included): the links are the
+            # point, and its stories are already reserved for it.
+            logger.warning("Theme %r posts without an overview: %s", theme["name"], exc)
+        card = self._theme_card(theme, overview, cfg)
+        meta = {
+            "theme": "card",
+            "theme_id": theme["id"],
+            "articles": [s["id"] for s in theme["stories"]],
+            "seed_votes": False,
+        }
+        body = self._theme_body(channel, notify, card, meta)
+        await self.store.acall(
+            "enqueue_theme",
+            destination,
+            THEMES_TOPIC,
+            body,
+            theme["id"],
+            theme["stories"],
+            card,
+            overview or "",
+        )
+        logger.info(
+            "Theme %r posted: %d stories, %d outlets",
+            theme["name"],
+            card["theme"]["stories"],
+            card["theme"]["outlets"],
+        )
+
+    async def _post_theme_update(self, destination, notify, channel, theme, cfg) -> None:
+        """Reply in the theme's thread with its new coverage; refresh the parent's counts."""
+        new = [s for s in theme["stories"] if not s["_posted"]]
+        update = None
+        minimum = int(cfg["update_summary_min"])
+        if minimum and len(new) >= minimum:
+            sources = await self._theme_texts(new, 4)
+            try:
+                briefing = await self.summarizer.summarize_theme(
+                    theme["name"], sources, previous=theme.get("overview") or None
+                )
+                update = briefing["overview"]
+            except Exception as exc:
+                logger.info("Theme %r update without a summary: %s", theme["name"], exc)
+        shown = themes.coverage(new, int(cfg["max_links"]))
+        reply = {
+            "theme": {"name": theme["name"], "update": update or "", "new": len(new)},
+            "items": [themes.link_item(s) for s in shown],
+            "more": max(0, len(new) - len(shown)),
+        }
+        # The parent keeps its own links; only its counts move on.
+        fresh = self._theme_card(theme, theme.get("overview"), cfg)
+        parent = dict(theme.get("card") or fresh)
+        parent["theme"] = {
+            **parent["theme"],
+            "stories": fresh["theme"]["stories"],
+            "outlets": fresh["theme"]["outlets"],
+            "updated": self._clock(time.time()),
+        }
+        parent["more"] = max(0, fresh["theme"]["stories"] - len(parent["items"]))
+        meta = {
+            "theme": "reply",
+            "theme_id": theme["id"],
+            "articles": [s["id"] for s in new],
+            "seed_votes": False,
+        }
+        body = self._theme_body(channel, notify, reply, meta)
+        parent_meta = {"theme": "card", "theme_id": theme["id"], "seed_votes": False}
+        body["parent"] = {"summary": json.dumps(parent), "meta": parent_meta}
+        await self.store.acall(
+            "enqueue_theme", destination, THEMES_TOPIC, body, theme["id"], new, parent
+        )
+
+    @staticmethod
+    def _theme_body(channel, notify, content: dict, meta: dict) -> dict:
+        body = {"channel": channel, "summary": json.dumps(content), "meta": meta}
+        owner = getattr(notify, "__self__", None)
+        if owner is not None and hasattr(owner, "digest_payloads"):
+            body["payloads"] = owner.digest_payloads(THEMES_TOPIC, body["summary"], meta)
+        return body
 
     async def _start_run(
         self,
@@ -1008,6 +1271,18 @@ class DigestPipeline:
     def _record_message(self, platform: str, message: str, meta: dict, index: int) -> None:
         articles = meta.get("articles") or []
         try:
+            if meta.get("theme_id"):
+                if index != 0:
+                    return
+                if meta.get("theme") == "card":
+                    # Replies thread under it; questions in its thread draw on its stories.
+                    self.store.set_theme_message(meta["theme_id"], platform, message)
+                    self.store.record_stories(platform, message, articles)
+                else:
+                    parent = self.store.theme_message(meta["theme_id"], platform)
+                    if parent:
+                        self.store.extend_message_stories(platform, parent, articles)
+                return
             if meta.get("single"):
                 if articles:
                     self.store.record_message(platform, message, articles[0])
@@ -1067,6 +1342,16 @@ class DigestPipeline:
                 }
                 if "payloads" in body:
                     meta["_payloads"] = body["payloads"]
+                if body["meta"].get("theme") == "reply":
+                    # Resolved now, not at enqueue: the parent may have been
+                    # posted earlier in this same flush. Without it the reply
+                    # posts on its own (it names its theme).
+                    parent = await self.store.acall(
+                        "theme_message", body["meta"]["theme_id"], platform
+                    )
+                    if parent:
+                        meta["_thread"] = parent
+                        meta["_parent"] = body.get("parent")
                 try:
                     await notify(row["topic"], body["summary"], channel=body["channel"], meta=meta)
                     await self.store.acall("delivered", row["id"])

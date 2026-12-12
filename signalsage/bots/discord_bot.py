@@ -28,6 +28,7 @@ from .formatter import (
     _SEVERITY_ORDER,
     IOC_TYPE_LABEL,
     NUMBER_EMOJI,
+    THEME_ICON,
     _clean_icon,
     _digest_footer_parts,
     _overall_verdict,
@@ -38,6 +39,7 @@ from .formatter import (
     _source_label,
     _topic_icon,
     combined_digest_parts,
+    theme_parts,
     vote_hint,
 )
 
@@ -58,6 +60,40 @@ _SEVERITY_COLOUR = {
     "medium": 0xEAB308,
     "low": 0x2EB67D,
 }
+
+
+def _theme_embed(summary: str, meta: dict) -> discord.Embed:
+    """A theme post or update as one embed (Discord replies don't thread here)."""
+    from signalsage.digest.ranking import canonical_url
+
+    theme, items, more = theme_parts(summary)
+    name = str(theme.get("name") or "Developing story")[:200]
+    lines = []
+    for item in items[:15]:
+        url = canonical_url(str(item.get("url", "")))
+        title = str(item.get("headline", ""))[:160]
+        source = str(item.get("outlet") or _source_label(url))[:48]
+        lines.append(
+            f"• {f'[{title}]({url})' if url else title}" + (f" · {source}" if source else "")
+        )
+    if meta.get("theme") == "reply":
+        head = f"**{theme.get('new') or len(items)} new reports**"
+        if update := str(theme.get("update") or ""):
+            head += f"\n**What's new:** {update}"
+    else:
+        count = f"{theme.get('stories') or len(items)} reports"
+        if theme.get("outlets"):
+            count += f" from {theme['outlets']} outlets"
+        head = f"*Developing story · {count}*"
+        if overview := str(theme.get("overview") or ""):
+            head += f"\n{overview}"
+    if more:
+        lines.append(f"+{more} more reports")
+    return discord.Embed(
+        title=f"{THEME_ICON}  {name}"[:256],
+        description=(head + "\n\n" + "\n".join(lines))[:4096],
+        color=_DIGEST_COLOUR,
+    )
 
 
 def _combined_embed(topic_name: str, summary: str, meta: dict) -> discord.Embed:
@@ -159,6 +195,9 @@ def _digest_embeds(
     window = f"last {lookback}" if lookback else date.today().strftime("%B %d, %Y")
     top_n = int((meta or {}).get("top_stories_count", 10))
     bare = bool((meta or {}).get("bare"))
+
+    if (meta or {}).get("theme"):
+        return [_theme_embed(summary, meta or {})]
 
     parsed = _parse_digest_json(summary)
     if not parsed:
