@@ -355,6 +355,11 @@ class ArticleStore:
         post, nearly all headline rewrites of live or rolling stories.
         Both kinds of key are content fingerprints, so they can't collide.
 
+        After the window, a revision still counts as the story already sent
+        unless it was collected *repost_hours* or more after that post: live
+        blogs otherwise came back 36-40 h later as a stale version collected a
+        few hours after the first post (``_repost_after`` on recent articles).
+
         Pending deliveries count too, preventing simultaneous topic duplicates.
         Headline-only links count only with *include_headlines*: they keep a
         story from being a headline link twice, not from a full summary later.
@@ -381,15 +386,18 @@ class ArticleStore:
                         (destination, time.time() - repost_hours * 3600),
                     )
                 )
-            recent = [
-                json.loads(row[0])
-                for row in db.execute(
-                    """SELECT a.data FROM deliveries d JOIN articles a ON a.id=d.article
-                    WHERE d.destination=? AND a.collected>?"""
-                    + only,
-                    (destination, time.time() - 7 * 86400),
-                )
-            ]
+            recent = []
+            for data, delivered in db.execute(
+                """SELECT a.data, o.created FROM deliveries d JOIN articles a ON a.id=d.article
+                JOIN outbox o ON o.id=d.outbox
+                WHERE d.destination=? AND a.collected>?"""
+                + only,
+                (destination, time.time() - 7 * 86400),
+            ):
+                article = json.loads(data)
+                if repost_hours > 0:
+                    article["_repost_after"] = delivered + repost_hours * 3600
+                recent.append(article)
         return ids, recent
 
     def urgent_count(self, destination: str, since: float) -> int:
@@ -413,6 +421,12 @@ class ArticleStore:
         ids, recent = reservations
         if item["id"] in ids or item.get("identity") in ids:
             return True
+        identity, collected = item.get("identity"), item.get("collected")
+        if identity and collected is not None:
+            for other in recent:
+                after = other.get("_repost_after")
+                if after is not None and other.get("identity") == identity and collected < after:
+                    return True  # a revision from the same news cycle as that post
         vecs = recent_vecs or {}
         return any(
             similar_story(item, other, item_vec, vecs.get(other.get("id", ""))) for other in recent
