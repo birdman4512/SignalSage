@@ -228,7 +228,20 @@ async def filter_facts(run: Run) -> None:
 
 @stage("score")
 async def score(run: Run) -> None:
+    # Every candidate x every profile term: CPU work, kept off the event loop.
+    scored = await asyncio.to_thread(_score_all, run)
     keep = []
+    for article, value, reasons, veto in scored:
+        if veto or value <= 0:
+            await run.reject(article, value, reasons)
+            continue
+        article.update(relevance_score=value, reasons=reasons)
+        keep.append(article)
+    run.candidates = keep
+
+
+def _score_all(run: Run) -> list[tuple[dict, float, list[str], bool]]:
+    scored = []
     for article in run.candidates:
         if run.pipeline.summarizer is None and summary_mode(run.topic, article) != "facts":
             continue
@@ -252,12 +265,8 @@ async def score(run: Run) -> None:
             # An earlier run's model said relevant, but it missed the cut then.
             value = run.threshold
             reasons.append("Judged relevant in an earlier run")
-        if veto or value <= 0:
-            await run.reject(article, value, reasons)
-            continue
-        article.update(relevance_score=value, reasons=reasons)
-        keep.append(article)
-    run.candidates = keep
+        scored.append((article, value, reasons, veto))
+    return scored
 
 
 def _alert_text(article: dict) -> str:
@@ -299,14 +308,20 @@ async def alert(run: Run) -> None:
     run.candidates = await asyncio.to_thread(_alert_matches, run, terms or [], minimum)
 
 
+def urgent_fresh(run: Run) -> list[dict]:
+    """The candidates new enough for the urgent route: older matches wait for
+    the normal digest. Published time, else first seen."""
+    cutoff = run.started - urgent_max_age_seconds(run.pipeline.settings)
+    return [
+        article
+        for article in run.candidates
+        if (article.get("published_ts") or article.get("collected") or run.started) >= cutoff
+    ]
+
+
 def _alert_matches(run: Run, terms: list[str], minimum: int) -> list[dict]:
-    max_age = urgent_max_age_seconds(run.pipeline.settings)
     keep = []
-    for article in run.candidates:
-        # Urgent means new: older matches wait for the normal digest.
-        when = article.get("published_ts") or article.get("collected") or run.started
-        if run.urgent_route and when < run.started - max_age:
-            continue
+    for article in urgent_fresh(run) if run.urgent_route else run.candidates:
         text = _alert_text(article)
         if contains_any(text, terms) or (minimum and affected_count(text) >= minimum):
             keep.append(article)
