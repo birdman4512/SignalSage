@@ -112,13 +112,30 @@ def contains(text: str, phrase: str) -> bool:
     Chinese and Japanese phrases match anywhere, since those scripts have no
     word spacing.
     """
-    phrase = phrase.strip()
-    return bool(
-        phrase
-        and re.search(
-            f"(?<!{_WORD})" + re.escape(phrase) + _INFLECTION + f"(?!{_WORD})", text, re.I
-        )
-    )
+    pattern = _phrases_pattern((phrase.strip(),))
+    return bool(pattern and pattern.search(text))
+
+
+def contains_any(text: str, phrases) -> bool:
+    """True when *text* contains any of *phrases*, by the rules of :func:`contains`.
+
+    One combined search instead of one per phrase: the urgent pass checks every
+    topic's candidates against its alert terms (~45,000 checks), which held the
+    event loop for minutes on the e2-micro.
+    """
+    pattern = _phrases_pattern(tuple(sorted({p.strip() for p in phrases if p and p.strip()})))
+    return bool(pattern and pattern.search(text))
+
+
+@functools.lru_cache(maxsize=4096)
+def _phrases_pattern(phrases: tuple[str, ...]) -> re.Pattern | None:
+    """Compiled once: the CJK-aware boundaries make each pattern costly to build."""
+    phrases = tuple(p for p in phrases if p)
+    if not phrases:
+        return None
+    # Longest first, so a phrase isn't cut short by a shorter one it starts with.
+    body = "|".join(re.escape(p) for p in sorted(phrases, key=len, reverse=True))
+    return re.compile(f"(?<!{_WORD})(?:{body}){_INFLECTION}(?!{_WORD})", re.I)
 
 
 def fingerprint(value) -> str:

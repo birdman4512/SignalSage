@@ -31,7 +31,13 @@ from typing import Any
 from signalsage.llm.base import LLMRateLimitError
 
 from .enrichers import facts_text
-from .ranking import affected_count, contains, score_article, semantic_feedback_bonus, similar_story
+from .ranking import (
+    affected_count,
+    contains_any,
+    score_article,
+    semantic_feedback_bonus,
+    similar_story,
+)
 from .summarizer import SummaryValidationError, excerpt_summary
 
 logger = logging.getLogger(__name__)
@@ -287,21 +293,24 @@ async def alert(run: Run) -> None:
         return
     terms = run.alert_terms if run.alert_terms is not None else run.topic.get("alert_keywords")
     minimum = alert_min_affected(run.topic, run.urgent_route)
-    max_age = urgent_max_age_seconds(run.pipeline.settings)
     if not terms and not minimum and run.topic.get("filter") and not run.urgent_route:
         return
+    # Thousands of candidates x regexes: CPU work, kept off the event loop.
+    run.candidates = await asyncio.to_thread(_alert_matches, run, terms or [], minimum)
+
+
+def _alert_matches(run: Run, terms: list[str], minimum: int) -> list[dict]:
+    max_age = urgent_max_age_seconds(run.pipeline.settings)
     keep = []
     for article in run.candidates:
-        text = _alert_text(article)
-        named = any(contains(text, term) for term in terms or [])
-        if not named and not (minimum and affected_count(text) >= minimum):
-            continue
         # Urgent means new: older matches wait for the normal digest.
         when = article.get("published_ts") or article.get("collected") or run.started
         if run.urgent_route and when < run.started - max_age:
             continue
-        keep.append(article)
-    run.candidates = keep
+        text = _alert_text(article)
+        if contains_any(text, terms) or (minimum and affected_count(text) >= minimum):
+            keep.append(article)
+    return keep
 
 
 @stage("cluster")
