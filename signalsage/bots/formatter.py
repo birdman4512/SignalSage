@@ -135,12 +135,14 @@ def format_slack_message(
     verdict_emoji, verdict_text = _overall_verdict(results)
     colour = _verdict_colour(results)
     total_providers = len([r for r in results if not r.error])
+    ioc_value = _escape_mrkdwn(ioc.value)
+    assessment = _md_to_mrkdwn(_escape_mrkdwn(llm_summary or ""))
 
     # ── header: IOC value + type context ────────────────────────────────────
     blocks: list[dict] = [
         {
             "type": "section",
-            "text": {"type": "mrkdwn", "text": f"*🔍  `{ioc.value}`*"},
+            "text": {"type": "mrkdwn", "text": f"🔍  `{ioc_value}`"},
         },
         {
             "type": "context",
@@ -160,11 +162,11 @@ def format_slack_message(
     ]
 
     # ── LLM assessment ───────────────────────────────────────────────────────
-    if llm_summary:
+    if assessment:
         blocks.append(
             {
                 "type": "section",
-                "text": {"type": "mrkdwn", "text": f"*Assessment:*\n{llm_summary}"},
+                "text": {"type": "mrkdwn", "text": f"*Assessment:*\n{assessment}"},
             }
         )
     elif assessment_pending:
@@ -207,9 +209,9 @@ def format_slack_message(
 
     blocks.append({"type": "divider"})
 
-    fallback = f"IOC Report: {ioc.value} ({label}) — {verdict_emoji} {verdict_text}"
-    if llm_summary:
-        fallback += f"\n{llm_summary}"
+    fallback = f"IOC Report: {ioc_value} ({label}) — {verdict_emoji} {verdict_text}"
+    if assessment:
+        fallback += f"\n{assessment}"
 
     return {
         "text": fallback,
@@ -272,8 +274,13 @@ def _md_to_mrkdwn(text: str) -> str:
     # Bold: **text** or __text__ → *text*
     text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
     text = re.sub(r"__(.+?)__", r"*\1*", text)
-    # Headings: ### text → *text*
-    text = re.sub(r"^#{1,6}\s+(.+)$", r"*\1*", text, flags=re.MULTILINE)
+    # A heading may already have been bolded above.
+    text = re.sub(
+        r"^#{1,6}[ \t]+(?:\*([^*\n]+)\*|(.+))$",
+        lambda match: f"*{match[1] or match[2]}*",
+        text,
+        flags=re.MULTILINE,
+    )
     # Unordered list markers: "- " or "* " at line start → "• "
     text = re.sub(r"^[\-\*]\s+", "• ", text, flags=re.MULTILINE)
     return text.strip()

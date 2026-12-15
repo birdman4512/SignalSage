@@ -6,6 +6,7 @@ from signalsage.bots.formatter import (
     _clean_icon,
     _parse_digest_json,
     format_digest_slack_message,
+    format_slack_message,
 )
 from signalsage.intel.base import IntelResult
 from signalsage.ioc.models import IOC, IOCType
@@ -67,6 +68,17 @@ def _all_section_texts(payloads: list[dict]) -> list[str]:
 
 def _joined_plain(messages: list[str]) -> str:
     return "\n".join(messages)
+
+
+def test_slack_ioc_assessment_uses_slack_markdown():
+    payload = format_slack_message(
+        _ioc(),
+        [_result()],
+        llm_summary="### **Risk**\n- **Review** and __monitor__ <example> & related findings.",
+    )
+    assessment = "*Risk*\n• *Review* and *monitor* &lt;example&gt; &amp; related findings."
+    assert f"*Assessment:*\n{assessment}" in _all_section_texts([payload])
+    assert payload["text"].endswith(assessment)
 
 
 def test_parse_digest_json_structured_object_with_overview():
