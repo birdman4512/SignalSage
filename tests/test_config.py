@@ -219,3 +219,14 @@ def test_age_penalty_per_day_must_be_a_non_negative_number():
     validate_digests({"topics": [{"name": "T", "sources": [], "age_penalty_per_day": 0}]})
     with pytest.raises(ConfigError, match="age_penalty_per_day"):
         validate_digests({"topics": [{"name": "T", "sources": [], "age_penalty_per_day": -1}]})
+
+
+def test_selective_must_be_boolean():
+    from signalsage.config import ConfigError, validate_config, validate_digests
+
+    validate_config({"digest": {"selective": True}})
+    validate_digests({"topics": [{"name": "T", "sources": [], "selective": False}]})
+    with pytest.raises(ConfigError, match="digest.selective"):
+        validate_config({"digest": {"selective": "yes"}})
+    with pytest.raises(ConfigError, match=r"topics\[0\]\.selective"):
+        validate_digests({"topics": [{"name": "T", "sources": [], "selective": "yes"}]})

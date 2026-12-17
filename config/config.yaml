@@ -113,6 +113,8 @@ digest:
   headline_count: 5                # extra headline-only links per post (no LLM cost); topics can override
   age_penalty_per_day: 0.5         # ranking only: stories that missed a run stay candidates, fading
                                    # by this much score per day so leftovers don't crowd out fresh news
+  selective: true                  # post 0..N instead of padding quiet runs: raises auto-pass bar,
+                                   # decays threshold with age, and tells Gemini to drop routine filler
   seed_vote_reactions: ${SEED_VOTE_REACTIONS:-true}  # bot pre-adds 👍/👎 to each story; false = users add their own
   profile:
     minimum_score: 2.5

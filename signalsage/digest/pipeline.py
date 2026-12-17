@@ -813,6 +813,12 @@ class DigestPipeline:
         key_parts: list = [profile, include, exclude]
         if topic.get("filter"):
             key_parts.append(topic["filter"])  # a new filter reconsiders rejections
+        if (
+            not urgent
+            and not topic.get("watch_mode")
+            and bool(topic.get("selective", self.settings.get("selective", False)))
+        ):
+            key_parts.append("selective")
         profile_key = fingerprint(key_parts)
         max_age_days = float(self.settings.get("max_article_age_days", 8))
         if urgent_route:

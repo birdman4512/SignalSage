@@ -82,6 +82,14 @@ async def test_judge_batch_maps_verdicts_by_id_and_drops_unknown():
     assert out == {"a1": (True, "cyber")}
 
 
+async def test_judge_batch_selective_adds_no_filler_guidance():
+    llm = AsyncMock()
+    llm.complete.return_value = json.dumps({"verdicts": []})
+    await DigestSummarizer(llm, batch_size=8).judge_relevance_batch([ART_A], {"selective": True})
+    system_prompt = llm.complete.call_args.kwargs["system"]
+    assert "relevant=false" in system_prompt and "pad" in system_prompt
+
+
 def test_batch_mode_changes_cache_key():
     llm = SimpleNamespace(model="m")
     assert DigestSummarizer(llm).cache_key != DigestSummarizer(llm, batch_size=8).cache_key

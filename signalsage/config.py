@@ -93,6 +93,8 @@ def validate_config(config: dict) -> dict:
             ):
                 raise ConfigError("digest.gemini_fallback_models must be a list of model names")
         _post_mode(digest.get("post_mode"), "digest.post_mode")
+        if "selective" in digest and not isinstance(digest["selective"], bool):
+            raise ConfigError("digest.selective must be true or false")
         routing = digest.get("routing")
         if routing is not None and routing is not False:
             if not isinstance(routing, dict):
@@ -267,6 +269,8 @@ def _validate_stage_options(topic: dict, path: str) -> None:
     for key in ("repost_window_hours", "age_penalty_per_day"):
         if key in topic:
             _positive_number(topic[key], f"{path}.{key}", allow_zero=True)
+    if "selective" in topic and not isinstance(topic["selective"], bool):
+        raise ConfigError(f"{path}.selective must be true or false")
     if "alert_min_affected" in topic:
         value = topic["alert_min_affected"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:

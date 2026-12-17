@@ -1016,3 +1016,129 @@ async def test_scans_leave_out_stored_text_and_prepare_loads_it(tmp_path):
     prepared = await pipeline.prepare(scanned)
     assert prepared["body"] == "Full article text." and prepared["body_kind"] == "article"
     assert "_body_stored" not in prepared
+
+
+async def test_selective_can_post_nothing_for_single_match_or_open_topic(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.settings["selective"] = True
+    pipeline.summarizer.judge_relevance = AsyncMock(return_value=(False, "Routine filler"))
+
+    ingest(pipeline)  # single headline keyword match (score 3.0 < selective auto bar 5.5)
+    await pipeline.publish(TOPIC, 3)
+    assert dest.messages == []
+    assert pipeline.summarizer.judge_relevance.await_count == 1
+    assert pipeline.summarizer.judge_relevance.call_args.args[1]["selective"] is True
+
+    pipeline.summarizer.judge_relevance.reset_mock()
+    open_topic = {"name": "World News", "sources": [SOURCE]}
+    ingest(
+        pipeline,
+        {
+            "title": "Local council meets Tuesday",
+            "summary": "Routine meeting.",
+            "link": "https://source.test/open",
+            "published_ts": None,
+        },
+        topic=open_topic,
+    )
+    await pipeline.publish(open_topic, 3)
+    assert dest.messages == []
+    assert pipeline.summarizer.judge_relevance.await_count == 1
+
+
+async def test_selective_applies_age_decay_to_thresholds_and_skips_stale(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.settings.update({"selective": True, "age_penalty_per_day": 1.5})
+    topic = {"name": "Cyber", "keywords": ["CVE", "ransomware"], "sources": [SOURCE]}
+    pipeline.keywords.seed_defaults(topic["name"], ["CVE", "ransomware"], [])
+    now = time.time()
+
+    # Raw score 6.0 (two headline keywords): 5 days old -> effective -1.5 (<= 0, dropped without LLM).
+    ingest(
+        pipeline,
+        {
+            "title": "CVE-2026-0001 ransomware old news",
+            "summary": "Old CVE ransomware report.",
+            "link": "https://source.test/old",
+            "published_ts": now - 5 * 86400,
+        },
+        topic=topic,
+    )
+    # Raw score 6.0: 1 day old -> effective 4.5 (< 5.5 auto bar, sent to Gemini judge).
+    ingest(
+        pipeline,
+        {
+            "title": "CVE-2026-0002 ransomware update",
+            "summary": "Recent CVE ransomware report.",
+            "link": "https://source.test/recent",
+            "published_ts": now - 1 * 86400,
+        },
+        topic=topic,
+    )
+
+    await pipeline.publish(topic, 3)
+    assert pipeline.summarizer.judge_relevance.await_count == 1
+    assert "0002" in pipeline.summarizer.judge_relevance.call_args.args[0]["title"]
+    assert len(dest.messages) == 1
+    assert len(dest.messages[0][1]["items"]) == 1
+
+
+async def test_selective_drops_weak_headlines_and_skips_watch_facts(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.settings.update({"selective": True, "headline_count": 3})
+    topic = {"name": "Cyber", "keywords": ["CVE", "ransomware"], "sources": [SOURCE]}
+    pipeline.keywords.seed_defaults(topic["name"], ["CVE", "ransomware"], [])
+
+    # Two strong matches (6.0 >= 5.5) fill the top_n*2 window with no Gemini judge call;
+    # the first is summarized, the second rides as an Also headline, and the weak match (3.0)
+    # outside the window must not be pulled in as an Also headline.
+    for i in (1, 2):
+        ingest(
+            pipeline,
+            {
+                "title": f"CVE-2026-999{i} ransomware campaign",
+                "summary": f"Major CVE and ransomware wave {i}.",
+                "link": f"https://source.test/strong{i}",
+                "published_ts": None,
+            },
+            topic=topic,
+        )
+    ingest(
+        pipeline,
+        {
+            "title": "CVE-2026-1111 minor patch",
+            "summary": "Minor CVE fix.",
+            "link": "https://source.test/weak",
+            "published_ts": None,
+        },
+        topic=topic,
+    )
+
+    await pipeline.publish(topic, 1)
+    assert len(dest.messages) == 1
+    _, summary, _, _ = dest.messages[0]
+    assert len(summary["items"]) == 1
+    assert len(summary["more"]) == 1
+    assert "minor patch" not in summary["more"][0]["headline"]
+    assert pipeline.summarizer.judge_relevance.await_count == 0
+
+    # Watch/facts topics bypass selective Gemini checks.
+    pipeline.summarizer.judge_relevance.reset_mock()
+    watch_topic = {
+        "name": "Leaks",
+        "sources": [SOURCE],
+        "watch_mode": True,
+        "summarize": "facts",
+    }
+    ingest(
+        pipeline,
+        {
+            "title": "Example Corp listed",
+            "summary": "Leak listing for example.test",
+            "link": "https://source.test/leak",
+            "facts": {"domain": "example.test", "country": "AU"},
+        },
+        topic=watch_topic,
+    )
+    await pipeline.publish(watch_topic, 3)
+    assert pipeline.summarizer.judge_relevance.await_count == 0

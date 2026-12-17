@@ -360,21 +360,41 @@ async def cluster(run: Run) -> None:
     run.clustered = await asyncio.to_thread(_cluster, run)
 
 
+def is_selective(run: Run) -> bool:
+    """Whether quiet runs prefer posting nothing over padding with weak/stale stories."""
+    if run.urgent or run.topic.get("watch_mode"):
+        return False
+    return bool(run.topic.get("selective", run.pipeline.settings.get("selective", False)))
+
+
+def effective_score(run: Run, article: dict, now: float) -> float:
+    """Relevance score less ``age_penalty_per_day`` for each day since the story appeared."""
+    per_day = float(
+        run.topic.get("age_penalty_per_day", run.pipeline.settings.get("age_penalty_per_day", 0.5))
+    )
+    seen = article.get("published_ts") or article.get("collected") or now
+    days = max(0.0, now - float(seen)) / 86400
+    return float(article["relevance_score"]) - per_day * days
+
+
+def auto_threshold(run: Run) -> float:
+    """Score needed to qualify without a Gemini relevance check."""
+    if is_selective(run):
+        return max(float(run.threshold) + 3.0, 5.5)
+    return float(run.threshold)
+
+
 def rank_key(run: Run, now: float):
     """Score, less ``age_penalty_per_day`` for each day since the story appeared.
 
     Stories that missed one run's cut stay candidates for later runs; the
     penalty lets them compete with fresh ones without a strong but days-old
-    story outranking today's news. Only ordering uses it; thresholds don't.
+    story outranking today's news.
     """
-    per_day = float(
-        run.topic.get("age_penalty_per_day", run.pipeline.settings.get("age_penalty_per_day", 0.5))
-    )
 
     def key(article: dict) -> tuple[float, float]:
         seen = article.get("published_ts") or article.get("collected") or now
-        days = max(0.0, now - float(seen)) / 86400
-        return (article["relevance_score"] - per_day * days, float(seen))
+        return (effective_score(run, article, now), float(seen))
 
     return key
 
@@ -435,6 +455,12 @@ async def select(run: Run) -> None:
     # Bound model work even when a feed or first-install backlog is large:
     # at most top_n * 2 distinct stories are considered per run, with a
     # soft per-source diversity cap that backfills if needed.
+    now = time.time()
+    selective = is_selective(run)
+    auto_bar = auto_threshold(run)
+    # Bound model work even when a feed or first-install backlog is large:
+    # at most top_n * 2 distinct stories are considered per run, with a
+    # soft per-source diversity cap that backfills if needed.
     max_per_source = max(
         0, int(run.topic.get("max_per_source", p.settings.get("max_per_source", 2)))
     )
@@ -445,6 +471,8 @@ async def select(run: Run) -> None:
         if len(window) >= run.top_n * 2:
             break
         if time.monotonic() < p._generation_retry.get(article["id"], 0):
+            continue
+        if selective and effective_score(run, article, now) <= 0:
             continue
         src_key = str(article.get("source_url") or article.get("source_name") or "").strip()
         if max_per_source > 0 and src_key and source_counts.get(src_key, 0) >= max_per_source:
@@ -457,11 +485,23 @@ async def select(run: Run) -> None:
         if len(window) >= run.top_n * 2:
             break
         window.append(article)
-    borderline = [a for a in window if a["relevance_score"] < run.threshold]
+    if selective:
+        borderline = [
+            a
+            for a in window
+            if summary_mode(run.topic, a) != "facts"
+            and not a.get("judged_relevant")
+            and not a.get("routed")
+            and effective_score(run, a, now) < auto_bar
+        ]
+    else:
+        borderline = [a for a in window if a["relevance_score"] < run.threshold]
     judge_ids = {a["id"] for a in borderline}
     verdicts: dict = {}
     if borderline and p.summarizer is not None:
         judge_profile = {**run.profile, "keywords": run.include, "topic_name": run.topic["name"]}
+        if selective:
+            judge_profile["selective"] = True
         if run.topic.get("description"):
             judge_profile["topic_description"] = str(run.topic["description"]).strip()
         if hasattr(run.store, "recent_feedback_headlines"):
@@ -620,6 +660,11 @@ async def headlines(run: Run) -> None:
     No model work. A story shown this way is never a headline link again, but
     stays a candidate: a later, quieter run can still summarize it.
     """
+    if not run.selected:
+        return
+    now = time.time()
+    selective = is_selective(run)
+    auto_bar = auto_threshold(run)
     count = (
         0
         if run.urgent
@@ -629,9 +674,14 @@ async def headlines(run: Run) -> None:
         if len(run.headlines) >= count:
             break
         vec_a = run.cand_vecs.get(article["id"])
+        if selective:
+            eff = effective_score(run, article, now)
+            confident = eff >= auto_bar or (bool(article.get("judged_relevant")) and eff > 0)
+        else:
+            confident = article["relevance_score"] >= run.threshold
         if (
             article["id"] in run.tried
-            or article["relevance_score"] < run.threshold
+            or not confident
             or (
                 run.headline_reservations
                 and all(
