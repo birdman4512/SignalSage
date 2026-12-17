@@ -144,3 +144,70 @@ async def test_slack_thread_followup_answers_from_cached_article(tmp_path):
     assert handled
     slack.summarizer.answer_followup.assert_awaited_once()
     say.assert_awaited_once_with(text="Fixed in v2.4.", thread_ts="55.1")
+
+
+async def test_slack_channel_thread_followup_requires_mention_and_dedupes(tmp_path):
+    from signalsage.bots.slack import SlackBot
+
+    store = ArticleStore(str(tmp_path))
+    store.ingest(
+        "News",
+        {"name": "Feed", "url": "https://source.test/feed"},
+        [
+            {
+                "title": "Redis breach",
+                "summary": "Short",
+                "link": "https://source.test/redis",
+                "published_ts": None,
+            }
+        ],
+    )
+    art_id = store.candidates("News", "p")[0]["id"]
+    store.cache_content(art_id, "No public PoC has been released.", "article text", [])
+    store.record_stories("slack", "C9:100.1", [art_id])
+
+    handlers = {}
+    slack = SlackBot.__new__(SlackBot)
+    slack.cfg = {}
+    slack.intel_cfg = {"auto_enrich": False}
+    slack.ioc_processor = SimpleNamespace(process=AsyncMock(return_value=[]))
+    slack.scheduler = SimpleNamespace(store=store)
+    slack.summarizer = SimpleNamespace(answer_followup=AsyncMock(return_value="No PoC reported."))
+    slack.auth = SimpleNamespace(authorized_slack=lambda u: True)
+    slack.app = SimpleNamespace(
+        event=lambda name: lambda fn: handlers.setdefault(name, fn),
+        action=lambda pattern: lambda fn: fn,
+        error=lambda fn: fn,
+    )
+    slack._register()
+
+    say = AsyncMock()
+    client = SimpleNamespace(auth_test=AsyncMock(return_value={"user_id": "U_BOT"}))
+
+    # Side-chat in the thread without @mention must not trigger Gemini.
+    await handlers["message"](
+        {"channel": "C9", "ts": "100.2", "thread_ts": "100.1", "user": "U1", "text": "good catch"},
+        say,
+        client,
+        {},
+    )
+    slack.summarizer.answer_followup.assert_not_awaited()
+    client.auth_test.assert_awaited_once()  # resolved and cached bot_user_id
+
+    # Mentioning @SignalSage in the channel thread triggers follow-up via message event.
+    mention_event = {
+        "channel": "C9",
+        "ts": "100.3",
+        "thread_ts": "100.1",
+        "user": "U1",
+        "text": "<@U_BOT> is there a poc?",
+    }
+    await handlers["message"](mention_event, say, client, {})
+    assert slack.summarizer.answer_followup.await_count == 1
+    say.assert_awaited_once_with(text="No PoC reported.", thread_ts="100.1")
+    client.auth_test.assert_awaited_once()  # cached, not called again
+
+    # If Slack also delivers app_mention for the same message ts, it must not double-reply or send HELP_TEXT.
+    await handlers["app_mention"](mention_event, say)
+    assert slack.summarizer.answer_followup.await_count == 1
+    assert say.await_count == 1

@@ -110,7 +110,7 @@ digest:
 
 A headline match scores a term's full weight and an excerpt-only match half. Stories at or above `minimum_score` qualify on their own (or at a higher bar when `digest.selective: true`, where age decay also lowers older stories' scores and only strong matches ride along as *Also* headlines); lower-scoring matches go to Gemini for a relevance check. Source trust and feedback adjust relevance but cannot promote an unrelated story. Topic `keywords` add weight-3 interests; topics can override profile fields with their own `profile` block. A topic with no keywords takes every story from its own sources—or sends them through Gemini first when `selective: true` (routed stories still have to be picked by routing).
 
-Reply to a digest post (in its Slack thread, or as a Discord reply) to ask a question about its stories; Gemini answers from those articles only.
+Reply to a digest post (mention the bot in its Slack thread, or reply on Discord) to ask a question about its stories; Gemini answers from those articles only.
 
 YAML keywords seed the persistent keyword store once; later edits use commands:
 

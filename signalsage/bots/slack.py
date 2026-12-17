@@ -56,6 +56,7 @@ class SlackBot:
         self.app = AsyncApp(token=self.cfg["bot_token"], request_verification_enabled=False)
         self._bot_user_id: str | None = None
         self._channel_names: TTLCache = TTLCache(maxsize=256, ttl=3600)
+        self._answered_threads: TTLCache = TTLCache(maxsize=256, ttl=300)
         self.scheduler: DigestScheduler | None = None  # set by main.py
         self._register()
 
@@ -68,6 +69,24 @@ class SlackBot:
         if cache is not None:
             cache[channel] = ch_name
         return ch_name
+
+    async def _mentions_bot(self, text: str, client, context=None) -> bool:
+        """Return True if *text* explicitly @mentions this bot user."""
+        bot_user_id = (
+            (context.get("bot_user_id") if isinstance(context, dict) else None)
+            or getattr(context, "bot_user_id", None)
+            or getattr(self, "_bot_user_id", None)
+        )
+        if not bot_user_id and client is not None and hasattr(client, "auth_test"):
+            try:
+                resp = await client.auth_test()
+                bot_user_id = resp.get("user_id") if isinstance(resp, dict) else None
+            except Exception as exc:
+                logger.debug("Could not resolve Slack bot user ID: %s", exc)
+        if bot_user_id:
+            self._bot_user_id = str(bot_user_id)
+            return bool(re.search(rf"<@{re.escape(self._bot_user_id)}(?:\|[^>]*)?>", text))
+        return False
 
     async def _maybe_answer_thread(self, event: dict, say) -> bool:
         """If *event* is a reply in a tracked digest thread, answer from cached story text."""
@@ -94,12 +113,28 @@ class SlackBot:
         )
         if not articles:
             return False
+        event_ts = event.get("ts")
+        event_key = f"{channel}:{event_ts}" if event_ts else ""
+        seen = getattr(self, "_answered_threads", None)
+        if seen is None:
+            seen = TTLCache(maxsize=256, ttl=300)
+            self._answered_threads = seen
+        if event_key and event_key in seen:
+            return True
+        if event_key:
+            seen[event_key] = True
         try:
             answer = await self.summarizer.answer_followup(question, articles)
         except Exception as exc:
             logger.warning("Thread follow-up failed: %s", exc)
             answer = f"⚠️ Could not answer follow-up: {exc}"
         await say(text=answer, thread_ts=thread_ts)
+        logger.info(
+            "Answered Slack thread follow-up in %s:%s (%d articles)",
+            channel,
+            thread_ts,
+            len(articles),
+        )
         return True
 
     def _ioc_allowed_in_channel(self, channel: str, ch_name: str | None) -> bool:
@@ -115,7 +150,7 @@ class SlackBot:
         """Register Slack event handlers."""
 
         @self.app.event("message")
-        async def on_message(event: dict, say, client) -> None:
+        async def on_message(event: dict, say, client, context=None) -> None:
             # Ignore bot messages and message subtypes (edits, deletes, etc.)
             if event.get("bot_id") or event.get("subtype"):
                 return
@@ -184,7 +219,12 @@ class SlackBot:
                     await say(text=version_text())
                 return  # don't also process commands as IOCs
 
-            if is_dm and await self._maybe_answer_thread(event, say):
+            if (
+                event.get("thread_ts")
+                and event.get("thread_ts") != event.get("ts")
+                and (is_dm or await self._mentions_bot(text, client, context))
+                and await self._maybe_answer_thread(event, say)
+            ):
                 return
 
             # --- IOC enrichment ---
