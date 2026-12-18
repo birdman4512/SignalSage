@@ -1083,46 +1083,76 @@ async def test_selective_applies_age_decay_to_thresholds_and_skips_stale(tmp_pat
     assert len(dest.messages[0][1]["items"]) == 1
 
 
-async def test_selective_drops_weak_headlines_and_skips_watch_facts(tmp_path):
+async def test_selective_judges_high_score_routed_and_gates_headlines(tmp_path):
     pipeline, dest = make_pipeline(tmp_path)
     pipeline.settings.update({"selective": True, "headline_count": 3})
-    topic = {"name": "Cyber", "keywords": ["CVE", "ransomware"], "sources": [SOURCE]}
+    topic = {
+        "name": "Cyber",
+        "keywords": ["CVE", "ransomware"],
+        "sources": [SOURCE],
+        "max_article_age_days": 1.5,
+    }
     pipeline.keywords.seed_defaults(topic["name"], ["CVE", "ransomware"], [])
+    now = time.time()
 
-    # Two strong matches (6.0 >= 5.5) fill the top_n*2 window with no Gemini judge call;
-    # the first is summarized, the second rides as an Also headline, and the weak match (3.0)
-    # outside the window must not be pulled in as an Also headline.
-    for i in (1, 2):
+    # Three high-scoring stories (6.0 each) + one 3-day-old story filtered out by topic max_article_age_days.
+    for i in (1, 2, 3):
         ingest(
             pipeline,
             {
                 "title": f"CVE-2026-999{i} ransomware campaign",
                 "summary": f"Major CVE and ransomware wave {i}.",
                 "link": f"https://source.test/strong{i}",
-                "published_ts": None,
+                "published_ts": now - i * 3600,
             },
             topic=topic,
         )
     ingest(
         pipeline,
         {
-            "title": "CVE-2026-1111 minor patch",
-            "summary": "Minor CVE fix.",
-            "link": "https://source.test/weak",
-            "published_ts": None,
+            "title": "CVE-2026-0000 ransomware old campaign",
+            "summary": "Three days old.",
+            "link": "https://source.test/too-old",
+            "published_ts": now - 3 * 86400,
         },
         topic=topic,
     )
 
+    # Approve the 2 stories inside window (top_n=1 -> window=2): #1 is summarized,
+    # #2 rides as the only Also headline, and #3 outside window is NOT pulled into Also.
     await pipeline.publish(topic, 1)
+    assert pipeline.summarizer.judge_relevance.await_count == 2
     assert len(dest.messages) == 1
     _, summary, _, _ = dest.messages[0]
     assert len(summary["items"]) == 1
     assert len(summary["more"]) == 1
-    assert "minor patch" not in summary["more"][0]["headline"]
-    assert pipeline.summarizer.judge_relevance.await_count == 0
+    assert "9993" not in summary["more"][0]["headline"]
+    assert "0000" not in summary["more"][0]["headline"]
 
-    # Watch/facts topics bypass selective Gemini checks.
+    # Routed stories also go through the selective Gemini cut (not auto-passed).
+    pipeline.summarizer.judge_relevance = AsyncMock(return_value=(False, "Off-topic"))
+    routed_topic = {"name": "World News", "sources": [SOURCE], "max_article_age_days": 1.5}
+    ingest(
+        pipeline,
+        {
+            "title": "Black holes merging in distant galaxy",
+            "summary": "NASA study.",
+            "link": "https://source.test/blackhole",
+            "published_ts": now - 1800,
+        },
+        topic=routed_topic,
+    )
+    art_id = pipeline.store.candidates(routed_topic["name"], "p")[0]["id"]
+    with pipeline.store.connect() as db:
+        db.execute(
+            "UPDATE topic_articles SET routed='AI: Astronomy' WHERE topic=? AND article=?",
+            (routed_topic["name"], art_id),
+        )
+    await pipeline.publish(routed_topic, 3)
+    assert pipeline.summarizer.judge_relevance.await_count == 1
+    assert len(dest.messages) == 1  # rejected -> nothing posted
+
+    # Watch/facts topics still bypass selective Gemini checks.
     pipeline.summarizer.judge_relevance.reset_mock()
     watch_topic = {
         "name": "Leaks",

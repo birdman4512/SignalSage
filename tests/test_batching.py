@@ -87,7 +87,7 @@ async def test_judge_batch_selective_adds_no_filler_guidance():
     llm.complete.return_value = json.dumps({"verdicts": []})
     await DigestSummarizer(llm, batch_size=8).judge_relevance_batch([ART_A], {"selective": True})
     system_prompt = llm.complete.call_args.kwargs["system"]
-    assert "relevant=false" in system_prompt and "pad" in system_prompt
+    assert "relevant=false" in system_prompt and "strict editor" in system_prompt
 
 
 def test_batch_mode_changes_cache_key():

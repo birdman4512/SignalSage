@@ -5,4 +5,5 @@ tags: [tech, technology]        # !digest tech
 schedule: "30 8,10,12,14,16 * * *"    # half past, so it doesn't queue behind the on-the-hour topics
 top_stories_count: 3
 headline_count: 3
+max_article_age_days: 1.5
 digest_channel: "#news"

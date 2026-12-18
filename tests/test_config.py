@@ -230,3 +230,14 @@ def test_selective_must_be_boolean():
         validate_config({"digest": {"selective": "yes"}})
     with pytest.raises(ConfigError, match=r"topics\[0\]\.selective"):
         validate_digests({"topics": [{"name": "T", "sources": [], "selective": "yes"}]})
+
+
+def test_max_article_age_days_must_be_positive():
+    from signalsage.config import ConfigError, validate_config, validate_digests
+
+    validate_config({"digest": {"max_article_age_days": 1.5}})
+    validate_digests({"topics": [{"name": "T", "sources": [], "max_article_age_days": 1.5}]})
+    with pytest.raises(ConfigError, match="max_article_age_days"):
+        validate_config({"digest": {"max_article_age_days": 0}})
+    with pytest.raises(ConfigError, match=r"topics\[0\]\.max_article_age_days"):
+        validate_digests({"topics": [{"name": "T", "sources": [], "max_article_age_days": -2}]})

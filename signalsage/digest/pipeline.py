@@ -818,9 +818,11 @@ class DigestPipeline:
             and not topic.get("watch_mode")
             and bool(topic.get("selective", self.settings.get("selective", False)))
         ):
-            key_parts.append("selective")
+            key_parts.append("selective-v2")
         profile_key = fingerprint(key_parts)
-        max_age_days = float(self.settings.get("max_article_age_days", 8))
+        max_age_days = float(
+            topic.get("max_article_age_days", self.settings.get("max_article_age_days", 8))
+        )
         if urgent_route:
             # Only new stories can be urgent (see stages.urgent_fresh).
             max_age_days = min(max_age_days, urgent_max_age_seconds(self.settings) / 86400)

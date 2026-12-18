@@ -72,6 +72,7 @@ def validate_config(config: dict) -> dict:
         for key in (
             "collection_minutes",
             "retention_days",
+            "max_article_age_days",
             "article_chars",
             "max_prompt_chars",
             "top_stories_count",
@@ -269,6 +270,8 @@ def _validate_stage_options(topic: dict, path: str) -> None:
     for key in ("repost_window_hours", "age_penalty_per_day"):
         if key in topic:
             _positive_number(topic[key], f"{path}.{key}", allow_zero=True)
+    if "max_article_age_days" in topic:
+        _positive_number(topic["max_article_age_days"], f"{path}.max_article_age_days")
     if "selective" in topic and not isinstance(topic["selective"], bool):
         raise ConfigError(f"{path}.selective must be true or false")
     if "alert_min_affected" in topic:

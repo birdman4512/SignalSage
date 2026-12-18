@@ -24,9 +24,14 @@ _IOC_SYSTEM_PROMPT = (
     "Do not repeat the raw numbers - interpret them."
 )
 _SELECTIVE_GUIDANCE = (
-    "Be a discerning editor: reject routine minor updates, fluff, PR, listicles, "
-    "and weak filler. It is better to return relevant=false for every article "
-    "(posting nothing) than to pad a digest with mediocre stories. "
+    "Act as a strict editor for this specific topic_name/topic_description: "
+    "reject anything off-topic for this channel (even if it matches a general keyword), "
+    "as well as routine minor updates, incremental follow-ups, commentary/opinion, PR, "
+    "listicles, small/unremarkable incidents, and weak filler. "
+    "Return relevant=true ONLY for genuinely significant, high-impact developments "
+    "worth interrupting a busy reader right now. "
+    "Do not try to fill a quota: returning relevant=false for every article "
+    "(posting nothing this run) is preferred over including mediocre stories. "
 )
 _SUMMARY_SCHEMA = {
     "type": "object",

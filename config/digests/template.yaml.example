@@ -7,6 +7,8 @@ tags: [mytag]                     # unique across topics
 schedule: "0 9,16 * * *"          # digest.timezone; use mon-fri for weekdays
 digest_channel: "#my-channel"    # Slack ID/name; Discord numeric channel ID
 top_stories_count: 5
+# headline_count: 3                # max Also headlines; default digest.headline_count (3)
+# max_article_age_days: 1.5        # freshness cutoff in days; default digest.max_article_age_days (8)
 # selective: false                 # override digest.selective (true = post 0..N, no padding)
 # post_mode: individual          # one post per story; default digest.post_mode (combined)
 keywords: ["local LLM", "ransomware"]

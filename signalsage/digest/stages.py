@@ -485,7 +485,9 @@ async def select(run: Run) -> None:
         if len(window) >= run.top_n * 2:
             break
         window.append(article)
-    if selective:
+    if selective and p.summarizer is not None:
+        borderline = [a for a in window if summary_mode(run.topic, a) != "facts"]
+    elif selective:
         borderline = [
             a
             for a in window
@@ -526,6 +528,8 @@ async def select(run: Run) -> None:
                 if not relevant:
                     await run.reject(article, article["relevance_score"], [reason])
                     continue
+                if selective:
+                    article["_selective_approved"] = True
                 article["reasons"].append(reason)
             if run.defer_preparation and article["id"] in judge_ids:
                 await run.store.acall(
@@ -543,11 +547,23 @@ async def select(run: Run) -> None:
             run.metrics["failed"] += 1
             p._generation_retry[article["id"]] = time.monotonic() + 300
             logger.warning("Article %s remains pending: %s", article["id"][:12], exc)
-    # Judged relevant but past the cut: remember the verdict, so a later run
-    # can pick the story without paying for the same model call again.
+    # Handle verdicts for window stories past top_n:
+    # - In selective mode, mark approved extras so headlines() can include them
+    #   on this run, reject explicitly rejected ones immediately, and do NOT
+    #   persist overflow as "relevant" across quiet future runs.
+    # - In non-selective mode, remember approved overflow so a later run can
+    #   pick it without paying for the same model call again.
     for article in window:
         verdict = verdicts.get(article["id"])
-        if article["id"] in run.tried or not isinstance(verdict, tuple) or not verdict[0]:
+        if article["id"] in run.tried or not isinstance(verdict, tuple):
+            continue
+        if selective:
+            if verdict[0]:
+                article["_selective_approved"] = True
+            else:
+                await run.reject(article, article["relevance_score"], [verdict[1]])
+            continue
+        if not verdict[0]:
             continue
         await run.store.acall(
             "decision",
@@ -675,8 +691,11 @@ async def headlines(run: Run) -> None:
             break
         vec_a = run.cand_vecs.get(article["id"])
         if selective:
-            eff = effective_score(run, article, now)
-            confident = eff >= auto_bar or (bool(article.get("judged_relevant")) and eff > 0)
+            if run.pipeline.summarizer is not None:
+                confident = bool(article.get("_selective_approved"))
+            else:
+                eff = effective_score(run, article, now)
+                confident = eff >= auto_bar
         else:
             confident = article["relevance_score"] >= run.threshold
         if (

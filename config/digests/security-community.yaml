@@ -5,6 +5,7 @@ tags: [community, seccomm]      # !digest community
 schedule: "20 8,10,12,14,16 * * *"     # every two hours from 8:20, 5 min apart from the other two-hourly topics (Sat skips 8am, Sun quiet)
 top_stories_count: 3
 headline_count: 3
+max_article_age_days: 1.5
 keywords: ["cve", "exploit", "incident", "apt"]
 exclude_keywords: []
 digest_channel: "#news"
