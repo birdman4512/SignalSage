@@ -1172,3 +1172,24 @@ async def test_selective_judges_high_score_routed_and_gates_headlines(tmp_path):
     )
     await pipeline.publish(watch_topic, 3)
     assert pipeline.summarizer.judge_relevance.await_count == 0
+
+
+async def test_selective_caps_window_at_llm_batch_size(tmp_path):
+    pipeline, dest = make_pipeline(tmp_path)
+    pipeline.settings.update(
+        {"selective": True, "llm_batch_size": 8, "max_per_source": 0, "post_mode": "individual"}
+    )
+    for i in range(12):
+        ingest(
+            pipeline,
+            {
+                "title": f"CVE-2026-{2000 + i} critical flaw {'token' * (i + 1)}",
+                "summary": f"Details for CVE-2026-{2000 + i}.",
+                "link": f"https://source.test/cap-{i}",
+                "published_ts": None,
+            },
+        )
+    await pipeline.publish(TOPIC, 8)
+    assert pipeline.summarizer.judge_relevance.await_count == 8
+    assert len(dest.messages) == 8
+    assert all(meta["single"] for _, _, _, meta in dest.messages)

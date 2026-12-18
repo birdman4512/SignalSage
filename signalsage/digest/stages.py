@@ -452,15 +452,18 @@ def _cluster(run: Run) -> list[dict]:
 async def select(run: Run) -> None:
     """Pick up to top_n stories: a bounded window, the model for borderline ones."""
     p = run.pipeline
-    # Bound model work even when a feed or first-install backlog is large:
-    # at most top_n * 2 distinct stories are considered per run, with a
-    # soft per-source diversity cap that backfills if needed.
     now = time.time()
     selective = is_selective(run)
     auto_bar = auto_threshold(run)
     # Bound model work even when a feed or first-install backlog is large:
-    # at most top_n * 2 distinct stories are considered per run, with a
-    # soft per-source diversity cap that backfills if needed.
+    # at most top_n * 2 distinct stories (capped to llm_batch_size in selective
+    # mode so judging stays a single batched call), with a soft per-source
+    # diversity cap that backfills if needed.
+    window_limit = run.top_n * 2
+    if selective:
+        batch_cap = int(p.settings.get("llm_batch_size", 8))
+        if batch_cap > 0:
+            window_limit = min(window_limit, max(run.top_n, batch_cap))
     max_per_source = max(
         0, int(run.topic.get("max_per_source", p.settings.get("max_per_source", 2)))
     )
@@ -468,7 +471,7 @@ async def select(run: Run) -> None:
     deferred_source: list[dict] = []
     source_counts: dict[str, int] = {}
     for article in run.clustered:
-        if len(window) >= run.top_n * 2:
+        if len(window) >= window_limit:
             break
         if time.monotonic() < p._generation_retry.get(article["id"], 0):
             continue
@@ -482,7 +485,7 @@ async def select(run: Run) -> None:
         if src_key:
             source_counts[src_key] = source_counts.get(src_key, 0) + 1
     for article in deferred_source:
-        if len(window) >= run.top_n * 2:
+        if len(window) >= window_limit:
             break
         window.append(article)
     if selective and p.summarizer is not None:
