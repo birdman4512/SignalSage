@@ -6,6 +6,7 @@ schedule: "20 8,10,12,14,16 * * *"     # every two hours from 8:20, 5 min apart 
 top_stories_count: 8
 headline_count: 0
 max_article_age_days: 1.5
+min_importance: 3
 keywords: ["cve", "exploit", "incident", "apt"]
 exclude_keywords: []
 digest_channel: "#news"
