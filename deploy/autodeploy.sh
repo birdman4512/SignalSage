@@ -47,9 +47,10 @@ fi
 
 log "Deploying $(git rev-parse --short HEAD) -> $short"
 git merge --ff-only --quiet "origin/$BRANCH"
-# Build while the old container keeps serving. On failure, step the checkout
-# back so the running code and the checkout agree.
-if ! docker compose build; then
+# Build while the old container keeps serving. --pull refreshes the base image
+# (e.g. python:3.14-slim security patches) on every deploy. On failure, step
+# the checkout back so the running code and the checkout agree.
+if ! docker compose build --pull; then
   git reset --hard --quiet "$local_sha"
   echo "$remote_sha" > "$FAILED_MARKER"
   log "Build failed for $short; still running $(git rev-parse --short HEAD). Delete $FAILED_MARKER to retry."
