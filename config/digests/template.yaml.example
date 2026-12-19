@@ -10,6 +10,7 @@ top_stories_count: 8
 # headline_count: 0                # max Also headlines; default digest.headline_count (0)
 # max_article_age_days: 1.5        # freshness cutoff in days; default digest.max_article_age_days (8)
 # selective: false                 # override digest.selective (true = post 0..N, no padding)
+# min_importance: 4                # 1-5 Gemini threshold when selective: true; default digest.min_importance (4)
 # post_mode: combined              # all stories in one post; default digest.post_mode (individual)
 keywords: ["local LLM", "ransomware"]
 exclude_keywords: ["sponsored"]

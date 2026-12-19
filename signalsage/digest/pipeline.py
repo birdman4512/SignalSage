@@ -818,7 +818,8 @@ class DigestPipeline:
             and not topic.get("watch_mode")
             and bool(topic.get("selective", self.settings.get("selective", False)))
         ):
-            key_parts.append("selective-v2")
+            min_imp = int(topic.get("min_importance", self.settings.get("min_importance", 4)))
+            key_parts.append(f"selective-v3-imp{min_imp}")
         profile_key = fingerprint(key_parts)
         max_age_days = float(
             topic.get("max_article_age_days", self.settings.get("max_article_age_days", 8))

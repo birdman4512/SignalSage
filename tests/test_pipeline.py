@@ -1028,9 +1028,10 @@ async def test_selective_can_post_nothing_for_single_match_or_open_topic(tmp_pat
     assert dest.messages == []
     assert pipeline.summarizer.judge_relevance.await_count == 1
     assert pipeline.summarizer.judge_relevance.call_args.args[1]["selective"] is True
+    assert pipeline.summarizer.judge_relevance.call_args.args[1]["min_importance"] == 4
 
     pipeline.summarizer.judge_relevance.reset_mock()
-    open_topic = {"name": "World News", "sources": [SOURCE]}
+    open_topic = {"name": "World News", "sources": [SOURCE], "min_importance": 5}
     ingest(
         pipeline,
         {
@@ -1044,6 +1045,7 @@ async def test_selective_can_post_nothing_for_single_match_or_open_topic(tmp_pat
     await pipeline.publish(open_topic, 3)
     assert dest.messages == []
     assert pipeline.summarizer.judge_relevance.await_count == 1
+    assert pipeline.summarizer.judge_relevance.call_args.args[1]["min_importance"] == 5
 
 
 async def test_selective_applies_age_decay_to_thresholds_and_skips_stale(tmp_path):

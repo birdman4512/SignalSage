@@ -241,3 +241,16 @@ def test_max_article_age_days_must_be_positive():
         validate_config({"digest": {"max_article_age_days": 0}})
     with pytest.raises(ConfigError, match=r"topics\[0\]\.max_article_age_days"):
         validate_digests({"topics": [{"name": "T", "sources": [], "max_article_age_days": -2}]})
+
+
+def test_min_importance_must_be_1_to_5():
+    from signalsage.config import ConfigError, validate_config, validate_digests
+
+    for level in range(1, 6):
+        validate_config({"digest": {"min_importance": level}})
+        validate_digests({"topics": [{"name": "T", "sources": [], "min_importance": level}]})
+    for bad in (0, 6, True, "4"):
+        with pytest.raises(ConfigError, match="digest.min_importance"):
+            validate_config({"digest": {"min_importance": bad}})
+        with pytest.raises(ConfigError, match=r"topics\[0\]\.min_importance"):
+            validate_digests({"topics": [{"name": "T", "sources": [], "min_importance": bad}]})

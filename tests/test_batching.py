@@ -4,6 +4,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from signalsage.digest.pipeline import DigestPipeline
 from signalsage.digest.store import ArticleStore
 from signalsage.digest.summarizer import DigestSummarizer, SummaryValidationError
@@ -82,12 +84,42 @@ async def test_judge_batch_maps_verdicts_by_id_and_drops_unknown():
     assert out == {"a1": (True, "cyber")}
 
 
-async def test_judge_batch_selective_adds_no_filler_guidance():
+async def test_judge_batch_selective_uses_importance_score():
     llm = AsyncMock()
-    llm.complete.return_value = json.dumps({"verdicts": []})
-    await DigestSummarizer(llm, batch_size=8).judge_relevance_batch([ART_A], {"selective": True})
-    system_prompt = llm.complete.call_args.kwargs["system"]
-    assert "relevant=false" in system_prompt and "strict editor" in system_prompt
+    llm.complete.return_value = json.dumps(
+        {
+            "verdicts": [
+                {"art_id": "a1", "importance": 3, "reason": "routine"},
+                {"art_id": "b2", "importance": 4, "reason": "major"},
+                {"art_id": "zz", "importance": 5, "reason": "unknown"},
+            ]
+        }
+    )
+    summarizer = DigestSummarizer(llm, batch_size=8)
+    out = await summarizer.judge_relevance_batch(
+        [ART_A, ART_B], {"selective": True, "min_importance": 4}
+    )
+    assert out == {"a1": (False, "[3/5] routine"), "b2": (True, "[4/5] major")}
+    assert (
+        "importance"
+        in llm.complete.call_args.kwargs["json_schema"]["properties"]["verdicts"]["items"][
+            "properties"
+        ]
+    )
+
+    llm.complete.return_value = json.dumps({"importance": 3, "reason": "minor update"})
+    assert await summarizer.judge_relevance(ART_A, {"selective": True, "min_importance": 4}) == (
+        False,
+        "[3/5] minor update",
+    )
+    llm.complete.return_value = json.dumps({"importance": 5, "reason": "breaking"})
+    assert await summarizer.judge_relevance(ART_A, {"selective": True, "min_importance": 4}) == (
+        True,
+        "[5/5] breaking",
+    )
+    llm.complete.return_value = json.dumps({"importance": 6, "reason": "out of range"})
+    with pytest.raises(ValueError, match="Invalid importance response"):
+        await summarizer.judge_relevance(ART_A, {"selective": True, "min_importance": 4})
 
 
 def test_batch_mode_changes_cache_key():

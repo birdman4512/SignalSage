@@ -115,6 +115,8 @@ digest:
                                    # by this much score per day so leftovers don't crowd out fresh news
   selective: true                  # post 0..N instead of padding quiet runs: Gemini edits every
                                    # window candidate (including routed/high-score) and only approved extras become headlines
+  min_importance: 4                # 1-5 Gemini importance threshold when selective: true
+                                   # (4 = major/notable only, 5 = breaking/must-read only)
   seed_vote_reactions: ${SEED_VOTE_REACTIONS:-true}  # bot pre-adds 👍/👎 to each story; false = users add their own
   profile:
     minimum_score: 2.5

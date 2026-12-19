@@ -96,6 +96,8 @@ def validate_config(config: dict) -> dict:
         _post_mode(digest.get("post_mode"), "digest.post_mode")
         if "selective" in digest and not isinstance(digest["selective"], bool):
             raise ConfigError("digest.selective must be true or false")
+        if "min_importance" in digest:
+            _importance_score(digest["min_importance"], "digest.min_importance")
         routing = digest.get("routing")
         if routing is not None and routing is not False:
             if not isinstance(routing, dict):
@@ -216,6 +218,11 @@ def _post_mode(value: Any, path: str) -> None:
         raise ConfigError(f"{path} must be one of: {', '.join(POST_MODES)}")
 
 
+def _importance_score(value: Any, path: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 5:
+        raise ConfigError(f"{path} must be a whole number from 1 to 5")
+
+
 def _validate_criteria(value: Any, path: str) -> None:
     """``{fact: [allowed values], hints: [regex, ...]}`` (topic filter, share_when)."""
     if not isinstance(value, dict) or not value:
@@ -274,6 +281,8 @@ def _validate_stage_options(topic: dict, path: str) -> None:
         _positive_number(topic["max_article_age_days"], f"{path}.max_article_age_days")
     if "selective" in topic and not isinstance(topic["selective"], bool):
         raise ConfigError(f"{path}.selective must be true or false")
+    if "min_importance" in topic:
+        _importance_score(topic["min_importance"], f"{path}.min_importance")
     if "alert_min_affected" in topic:
         value = topic["alert_min_affected"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:

@@ -384,6 +384,11 @@ def auto_threshold(run: Run) -> float:
     return float(run.threshold)
 
 
+def min_importance(run: Run) -> int:
+    """Minimum 1-5 Gemini importance score required when ``selective`` is enabled."""
+    return int(run.topic.get("min_importance", run.pipeline.settings.get("min_importance", 4)))
+
+
 def rank_key(run: Run, now: float):
     """Score, less ``age_penalty_per_day`` for each day since the story appeared.
 
@@ -507,6 +512,7 @@ async def select(run: Run) -> None:
         judge_profile = {**run.profile, "keywords": run.include, "topic_name": run.topic["name"]}
         if selective:
             judge_profile["selective"] = True
+            judge_profile["min_importance"] = min_importance(run)
         if run.topic.get("description"):
             judge_profile["topic_description"] = str(run.topic["description"]).strip()
         if hasattr(run.store, "recent_feedback_headlines"):
